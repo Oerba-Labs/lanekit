@@ -28,6 +28,7 @@ const fromPage = (first, last, names) => {
 }
 const { mainBlockOf, gateBlockOf, landBlockOf, pullBlockOf } = fromPage('mainBlockOf', 'pullBlockOf', ['mainBlockOf', 'gateBlockOf', 'landBlockOf', 'pullBlockOf'])
 const { prStepOf } = fromPage('prStepOf', 'prStepOf', ['prStepOf'])
+const { approachOf } = fromPage('APPROACH_STAGES', 'approachOf', ['approachOf'])
 const { fromHome } = fromPage('fromHome', 'fromHome', ['fromHome'])
 const colours = fromPage('HUES', 'huesOf', ['HUES', 'hueOf', 'huesOf'])
 // The command bar's own, of two of that name: the first is a form's words.
@@ -245,4 +246,60 @@ test('a slow-down is said as the gate says it: "4.4× slower than usual", second
     assert.equal(grownSaid({ seconds: 612, was: 0.4, since: 'was' }), '0.4s → 612s')
     assert.equal(grownSaid({ seconds: 300, was: 0.2, since: 'at most' }), 'at most 0.2s → 300s')
     assert.equal(grownSaid({ seconds: 120, was: 0, since: 'new' }), 'new → 120s')
+})
+
+test('Approach places each lane by what is known of it, and waits on you by the strip\'s rules, but for a failure its agent is at work on', () => {
+    const repo = (...lanes) => ({ id: 'demo', lanes: lanes.map((lane) => ({ kind: 'working', ahead: 1, dirty: 0, queue: { verdict: 'gate now' }, ...lane })) })
+    const agent = (lane, state, tool = null) => ({ repo: 'demo', lane, state, tool })
+    const one = (plan, name) => [...plan.up, ...plan.down].find((entry) => entry.name === name)
+    const lanes = repo(
+        { name: 'empty', kind: 'fresh', ahead: 0, queue: null },
+        { name: 'typing', dirty: 2, queue: { verdict: 'commit first' } },
+        { name: 'committed' },
+        { name: 'green', queue: { verdict: 'land now', green: true } },
+        { name: 'held', queue: { verdict: 'hold the gate', green: true, position: 1 } },
+        { name: 'full-missing', queue: { verdict: 'gate now', green: true, fullGreen: false } },
+        { name: 'gone', kind: 'landed' },
+        { name: 'asleep', aside: '2026-11-01' }
+    )
+    const plan = approachOf(lanes)
+    assert.deepEqual([...plan.up, ...plan.down].map((entry) => [entry.name, entry.stage]).sort(), [
+        ['committed', 'committed'], ['empty', 'started'], ['full-missing', 'committed'], ['green', 'verified'], ['held', 'verified'], ['typing', 'uncommitted']
+    ], 'a landed lane and one set aside are not on the field; a full suite still to pass keeps a verified tier at Committed')
+    assert.deepEqual(plan.up.map((entry) => [entry.name, entry.waits]), [['green', 'ready']], 'ready to land waits on you; verified but held behind another does not')
+    assert.ok(one(plan, 'typing').open && one(plan, 'empty').open && !one(plan, 'committed').open, 'nothing committed yet draws an open ring')
+
+    // Inside Verifying, and only there, the ring moves by a real step; an agent verifying through its tool has none to read.
+    const verifying = repo({ name: 'pressed' }, { name: 'by-agent' })
+    const job = (phase) => ({ state: 'running', repo: 'demo', lane: 'pressed', verb: 'gate', verify: { phase } })
+    const at = (phase) => one(approachOf(verifying, [], [job(phase)]), 'pressed').at
+    assert.ok(at('rebase') < at('tests') && at('tests') < at('record'), 'rebase, tests, record, left to right')
+    const asked = one(approachOf(verifying, [agent('by-agent', 'running', 'mcp__plugin_lanekit_lanekit__verify')]), 'by-agent')
+    assert.deepEqual([asked.stage, asked.phase, asked.atWork], ['verifying', null, true])
+    assert.equal(one(approachOf(repo({ name: 'x', dirty: 1 }), [agent('x', 'running', 'gate')]), 'x').stage, 'uncommitted', 'nothing can be verified with files uncommitted')
+
+    const again = approachOf(repo({ name: 'green', queue: { verdict: 'land now', green: true } }), [], [{ state: 'running', repo: 'demo', lane: 'green', verb: 'gate', verify: { phase: 'record' } }])
+    assert.deepEqual([again.up.length, again.down[0].stage], [0, 'verifying'], 'being verified, it is not ready yet, even where the queue already says so')
+
+    // Who it waits on.
+    const failed = repo({ name: 'broke', gate: { current: true, result: 'failed' } })
+    assert.equal(approachOf(failed).up[0]?.waits, 'failed', 'a failure nobody is at work on waits on you')
+    assert.equal(approachOf(failed, [agent('broke', 'done')]).up[0]?.waits, 'failed', 'one whose agent has finished, too')
+    for (const state of ['thinking', 'running']) {
+        const handled = approachOf(failed, [agent('broke', state, 'Edit')])
+        assert.deepEqual([handled.up.length, handled.down[0].failed], [0, 'verification'], `its agent ${state}: in hand, still said to have failed`)
+    }
+    assert.equal(approachOf(failed, [agent('broke', 'running', 'Edit'), agent('broke', 'needs-you', 'Bash')]).up[0].waits, 'agent', 'an agent that needs you comes first, whatever else is at work')
+    assert.equal(approachOf(repo({ name: 'stale', gate: { current: false, result: 'failed' } })).up.length, 0, 'a failure on an older commit says nothing of this one')
+    const reviewed = approachOf(repo({ name: 'review-8', review: 8, queue: { verdict: 'land now', green: true } }))
+    assert.deepEqual([reviewed.up.length, reviewed.down[0].stage, reviewed.down[0].toMain], [0, 'verified', false], 'a review lane never lands, so it does not wait on you to, and has no way to main')
+    assert.equal(approachOf(repo({ name: 'x' }), [{ repo: 'other', lane: 'x', state: 'needs-you' }]).up.length, 0, 'another repository\'s agent is not this lane\'s')
+
+    // What joins them, the first to land named first, whichever way round the two were found, and once.
+    const colliding = repo(
+        { name: 'alpha', queue: { verdict: 'hold the gate', position: 1, collisions: [{ lane: 'beta', paths: ['a.js'] }, { lane: 'gone', paths: ['b.js'] }] } },
+        { name: 'beta', queue: { verdict: 'gate now', position: 0, collisions: [{ lane: 'alpha', paths: ['a.js'] }] } }
+    )
+    assert.deepEqual(approachOf(colliding).pairs, [{ first: 'beta', then: 'alpha', paths: ['a.js'] }], 'a lane no longer on the field joins nothing')
+    assert.deepEqual(approachOf({ id: 'demo', error: 'no', lanes: [] }), { up: [], down: [], pairs: [] }, 'a repository that cannot be read has nothing on the field')
 })

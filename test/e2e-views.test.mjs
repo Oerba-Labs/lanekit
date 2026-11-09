@@ -1,7 +1,7 @@
 /**
  * The page end to end (test/e2e-harness says how): what changes as it happens, the page at the widths of a narrow window,
  * a middling one and a wide one, what waits on you, folding, the agents, the landing order's own view, a tab's title, the
- * keyboard, and main's full suite.
+ * keyboard, main's full suite, and Approach.
  *
  *     node --test test/e2e-views.test.mjs
  *
@@ -15,7 +15,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { after, before, test } from 'node:test'
-import { SLOW, skip, scratch, repo, env, git, commit, laneDir, open, card, RECORD, atRest, begin, end } from './e2e-harness'
+import { SLOW, skip, scratch, repo, env, git, commit, laneDir, open, card, RECORD, atRest, begin, end, lane as laneCommand } from './e2e-harness'
 
 let browser, base, page
 
@@ -171,7 +171,7 @@ test('a wide window keeps the page to a column of reading width, and the Log and
             if (!row.classList.contains('stuck')) return null
             return { top: row.getBoundingClientRect().top, bar: document.querySelector('header.bar').getBoundingClientRect().bottom, scrolled: scrollY, tabs: row.querySelectorAll('.view-tab').length, counts: row.querySelectorAll('.view-count').length }
         }), [], { what: 'the tabs stuck under the bar' })
-        assert.ok(Math.abs(stuck.top - stuck.bar) < 2 && stuck.scrolled > 0 && stuck.tabs === 2 && stuck.counts > 0, `under the bar, the Landing tab with its counts: ${JSON.stringify(stuck)}`)
+        assert.ok(Math.abs(stuck.top - stuck.bar) < 2 && stuck.scrolled > 0 && stuck.tabs === 3 && stuck.counts > 0, `under the bar, the Landing tab with its counts: ${JSON.stringify(stuck)}`)
     } finally {
         await wide.close()
     }
@@ -290,8 +290,8 @@ test('the landing order has a view of its own: a table of every lane in its grou
         const views = [...document.querySelectorAll('.views .view-tab')]
         return views.length ? views.map((tab) => ({ text: tab.textContent, selected: tab.getAttribute('aria-selected') })) : null
     }), [], { what: 'the Log and Landing tabs' })
-    assert.equal(tabs.length, 2)
-    assert.deepEqual(tabs.map((tab) => tab.selected), ['true', 'false'], 'the log first')
+    assert.equal(tabs.length, 3)
+    assert.deepEqual(tabs.map((tab) => tab.selected), ['true', 'false', 'false'], 'the log first')
     assert.match(tabs[1].text, /^Landing(\d+)+$/)
     // No line of the landing order over the log: the Landing tab counts each group in its colour instead.
     const over = await page.run(() => ({
@@ -337,7 +337,7 @@ test('the landing order has a view of its own: a table of every lane in its grou
     const name = table.lanes[0].name
     await page.click(((name) => [...document.querySelectorAll('tr.landing-lane .lane-name')].find((node) => node.textContent === name)), name)
     await page.until(((name) => document.querySelector('.landing').hidden && getComputedStyle(document.querySelector('ol.log')).display !== 'none' && card(name)?.classList.contains('flash')), [name], { what: `the log, with ${name} marked` })
-    assert.deepEqual(await page.run(() => [...document.querySelectorAll('.view-tab')].map((tab) => tab.getAttribute('aria-selected'))), ['true', 'false'])
+    assert.deepEqual(await page.run(() => [...document.querySelectorAll('.view-tab')].map((tab) => tab.getAttribute('aria-selected'))), ['true', 'false', 'false'])
 })
 
 test('from one view to the other, the view shown fades in whole: nothing in the log slides in from the page\'s corner, and nothing of the landing table fades over it', { skip, timeout: 60_000 * SLOW }, async () => {
@@ -549,4 +549,96 @@ test('main\'s full suite, where it runs nightly, is said on main\'s row: none ye
     const passed = await page.until(`(() => { const said = (${row})(); return said?.words[0]?.startsWith('done') ? { ...said, strip: (${strip})() } : null })`, [], { what: 'main\'s full suite passed, on its row' })
     assert.deepEqual(passed.words, ['done: Full suite passed · every test · 2 passed · 1 h ago', 'warn: No nightly job on this machine'], 'on main\'s newest, so no commit named')
     assert.ok(!passed.strip.some((item) => /Full suite/.test(item)), `the strip clear of it: ${JSON.stringify(passed.strip)}`)
+})
+
+test('Approach: every lane by how far it has come and whom it waits on, an agent\'s word moving it, a collision shown before a commit, and Land asked where you are', { skip, timeout: 120_000 * SLOW }, async () => {
+    const row = (name) => document.querySelector(`.approach:not([hidden]) [data-approach="demo/${name}"]`)
+    const tab = (label) => [...document.querySelectorAll('.view-tab')].find((node) => node.textContent.startsWith(label))
+    const bandOf = (name) => { const node = document.querySelector(`.approach:not([hidden]) [data-approach="demo/${name}"]`); return node ? (node.closest('.approach-band').classList.contains('up') ? 'up' : 'down') : null }
+    const reports = path.join(env.XDG_STATE_HOME, 'lanekit', 'agents')
+    fs.mkdirSync(reports, { recursive: true })
+    const report = (cwd, state, tool) => fs.writeFileSync(path.join(reports, 'claude-approach.json'), JSON.stringify({
+        key: 'claude-approach', agent: 'claude', host: os.hostname(), session: 'approach', cwd, state, tool, at: Date.now(), since: Date.now() - 60_000, pid: process.pid, pids: [process.pid]
+    }))
+    // Two lanes that conflict in one file, one of them with nothing committed: the queue reads uncommitted work as well.
+    laneCommand('new', 'approach-one')
+    commit(laneDir('approach-one'), 'app.txt', 'one\nTWO\nthree\n', 'Say two louder')
+    laneCommand('new', 'approach-two')
+    fs.writeFileSync(path.join(laneDir('approach-two'), 'app.txt'), 'one\nzwei\nthree\n')
+    await page.click(tab, 'Approach')
+    const drawn = await page.until((() => {
+        const on = (name) => document.querySelector(`.approach:not([hidden]) [data-approach="demo/${name}"]`)
+        const pill = document.querySelector('.approach-pill[data-pair]')
+        if (!on('approach-one') || !on('approach-two') || !pill) return null
+        return {
+            selected: [...document.querySelectorAll('.view-tab')].map((node) => node.getAttribute('aria-selected')),
+            stations: [...document.querySelectorAll('.approach-field .approach-stations span')].map((node) => node.textContent),
+            log: getComputedStyle(document.querySelector('ol.log')).display,
+            pill: pill.textContent, pair: pill.dataset.pair,
+            tethers: document.querySelectorAll('.approach-tether').length, ahead: document.querySelectorAll('.approach-ahead').length,
+            stages: Object.fromEntries([...document.querySelectorAll('[data-approach]')].map((node) => [node.dataset.approach.slice(5), node.dataset.stage])),
+            ringAt: Object.fromEntries([...document.querySelectorAll('[data-approach]')].map((node) => [node.dataset.approach.slice(5), node.querySelector('.approach-ring').getBoundingClientRect().left]))
+        }
+    }), [], { what: 'Approach, with the two lanes and what joins them' })
+    assert.deepEqual(drawn.selected, ['false', 'false', 'true'])
+    assert.deepEqual(drawn.stations, ['Started', 'Uncommitted', 'Committed', 'Verifying', 'Verified'])
+    assert.equal(drawn.log, 'none', 'the log out of sight, kept')
+    assert.equal(drawn.stages['approach-one'], 'committed')
+    assert.equal(drawn.stages['approach-two'], 'uncommitted')
+    assert.ok(drawn.ringAt['approach-two'] < drawn.ringAt['approach-one'], `further along is further right: ${JSON.stringify(drawn.ringAt)}`)
+    assert.equal(drawn.pill, 'app.txt', 'the file they conflict in')
+    assert.equal(drawn.pair, 'approach-one|approach-two', 'the committed one first: an arrow to it')
+    assert.equal(drawn.tethers, 1, 'one line between the two')
+    assert.equal(drawn.ahead, Object.keys(drawn.stages).length, 'a way to main for each lane')
+
+    // Nothing but an agent's word: the page is told of agents apart from the rest, and the lane must move all the same.
+    assert.equal(await page.run(bandOf, 'ready'), 'down', 'getting on without you at first')
+    report(laneDir('ready'), 'needs-you', 'Bash')
+    await page.until(() => document.querySelector('.approach:not([hidden]) [data-approach="demo/ready"]')?.closest('.approach-band')?.classList.contains('up'), [], { what: 'ready risen to Waiting on you' })
+    const risen = await page.run(() => ({ chip: document.querySelector('.approach:not([hidden]) [data-approach="demo/ready"] .agent-chip')?.textContent, needs: document.querySelector('[data-approach="demo/ready"] .approach-ring').classList.contains('needs-you'), count: document.querySelector('.view-waiting')?.textContent }))
+    assert.match(risen.chip, /Needs you · Bash/)
+    assert.ok(risen.needs, 'its ring says so')
+    assert.ok(Number(risen.count) >= 1, 'the tab counts what waits on you')
+    report(laneDir('ready'), 'running', 'Edit')
+    await page.until(() => document.querySelector('.approach:not([hidden]) [data-approach="demo/ready"]')?.closest('.approach-band')?.classList.contains('down'), [], { what: 'ready back down, once answered' })
+    assert.ok(await page.run(() => document.querySelector('[data-approach="demo/ready"] .approach-ring').classList.contains('at-work')), 'filled while something is at work')
+    fs.rmSync(path.join(reports, 'claude-approach.json'))
+    await page.until(() => !document.querySelector('[data-approach="demo/ready"] .approach-ring.at-work'), [], { what: 'its agent gone' })
+
+    // Choosing a lane says what it changes and what it collides on, under the field, and a press stays here.
+    await page.click(() => document.querySelector('[data-approach="demo/approach-two"] .lane-name'))
+    const details = await page.until((() => {
+        const pane = document.querySelector('.approach:not([hidden]) .approach-details')
+        return pane?.querySelector('.approach-title .lane-name')?.textContent === 'approach-two' ? { file: pane.querySelector('.approach-files li')?.textContent, order: pane.textContent } : null
+    }), [], { what: 'approach-two chosen, under the field' })
+    assert.match(details.file, /app\.txt.*conflicts with approach-one/)
+    assert.match(details.order, /approach-one lands first, then approach-two/)
+    await page.click(() => document.querySelector('[data-approach="demo/ready"] .lane-name'))
+    await page.until(() => document.querySelector('.approach-details .approach-title .lane-name')?.textContent === 'ready', [], { what: 'ready chosen' })
+    await page.click(() => [...document.querySelectorAll('.approach-details button')].find((node) => /Verify/.test(node.textContent)))
+    await page.click(() => [...document.querySelectorAll('.approach-details .confirm button')].find((node) => node.textContent === 'Verify it'))
+    await page.until(() => document.querySelector('[data-approach="demo/ready"]')?.dataset.waits === 'ready', [], { what: 'ready verified, and waiting on you to land it', timeout: 30_000 * SLOW })
+    assert.equal(await page.run(bandOf, 'ready'), 'up')
+    assert.equal(await page.run(() => document.querySelector('[data-approach="demo/ready"]').dataset.stage), 'verified')
+    await page.click(() => [...document.querySelectorAll('[data-approach="demo/ready"] .approach-head button')].find((node) => /Land/.test(node.textContent)))
+    const asked = await page.until((() => { const text = document.querySelector('.approach:not([hidden]) .approach-details .confirm')?.textContent; return text && /Land ready\?/.test(text) ? text : null }), [], { what: 'Land asked under the field' })
+    assert.match(asked, /Land ready\?/)
+    assert.equal(await page.run(() => document.querySelector('.view-tab[aria-selected="true"]').textContent.startsWith('Approach')), true, 'still on Approach')
+    await page.click(() => [...document.querySelectorAll('.approach-details .confirm button')].find((node) => node.textContent === 'Cancel'))
+    await page.until(() => !document.querySelector('.approach-details .confirm'), [], { what: 'the question gone' })
+
+    // The keyboard: l asks here too.
+    await page.run(() => { document.querySelector('[data-approach="demo/ready"]').focus(); document.activeElement.dispatchEvent(new KeyboardEvent('keydown', { key: 'l', bubbles: true, cancelable: true })); return true })
+    await page.until(() => /Land ready\?/.test(document.querySelector('.approach-details .confirm')?.textContent ?? ''), [], { what: 'l, asking on the field' })
+    await page.click(() => [...document.querySelectorAll('.approach-details .confirm button')].find((node) => node.textContent === 'Cancel'))
+    await page.until(() => !document.querySelector('.approach-details .confirm'), [], { what: 'the question gone' })
+
+    // A narrow column has the log, and no tab for what it cannot draw; widened, Approach is back.
+    await page.resize(700, 900)
+    await page.until(() => document.querySelectorAll('.view-tab').length === 2 && document.querySelector('.approach').hidden && getComputedStyle(document.querySelector('ol.log')).display !== 'none', [], { what: 'the log, in a narrow window' })
+    await page.resize(1400, 1000)
+    await page.until(() => document.querySelectorAll('.view-tab').length === 3 && !document.querySelector('.approach').hidden, [], { what: 'Approach again, widened' })
+    // Show in the log leaves the view for the lane's card.
+    await page.click(() => [...document.querySelectorAll('.approach-details button')].find((node) => node.textContent === 'Show in the log'))
+    await page.until(() => getComputedStyle(document.querySelector('ol.log')).display !== 'none' && document.querySelector('.approach').hidden, [], { what: 'the log, from Approach' })
 })
