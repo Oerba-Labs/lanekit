@@ -288,6 +288,13 @@ The page in the picture above, for every repository in a folder:
   so live: *Verifying · running the tests… · 12 s*. Where its tests wrote JUnit, the verification says their counts
   (*Verification failed · tier 1 · 2 passed, 1 failed, 1 skipped*). A failed verification shows the tests that did not
   pass, then the failing step and its last lines, kept with the run, so it is still there tomorrow.
+- **Approach**, the third tab beside Log and Landing, shows every lane by how far it has come and whom it waits on. Left to
+  right is Started, Uncommitted, Committed, Verifying and Verified, then main; only Verifying moves within a stage, since its
+  steps are the only ones anybody can know. The top band is what waits on you, an agent that needs you, a failed
+  verification nobody is at work on, a lane ready to land, and its tab counts them; when it is empty, nothing needs you. A
+  dashed line joins two lanes that conflict, as soon as they do, uncommitted files included, with the file and an arrow
+  to the one that lands first. A lane chosen says what it changes under the field, and Verify and Land are asked there. It
+  needs the width, so the side bar and a narrow window keep the Log.
 - **A commit chosen opens its details beside the log**, as Interactive Smartlog's right-hand side
   does: its whole message, its lane, hash, author and age, the files it changed (each opens its
   difference in the editor), and what can be done with it: as icons its terminal (in the editor),

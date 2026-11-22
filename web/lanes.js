@@ -250,7 +250,7 @@ const lessMotion = window.matchMedia?.('(prefers-reduced-motion: reduce)') ?? nu
 const POPS = typeof KeyframeEffect === 'function' && 'pseudoElement' in KeyframeEffect.prototype
 // The page's own loops (a state's pulse, the command bar's spinner, a busy lane's line), kept in time with the clock
 // rather than started again by each drawing that makes their node anew, which made them jump.
-const LOOPS = new Set(['pulse', 'spin', 'flow'])
+const LOOPS = new Set(['pulse', 'spin', 'flow', 'approach-flow'])
 
 const motion = (() => {
     let depth = 0
@@ -538,21 +538,25 @@ const keep = (part) => host.remember({ ...(host.recall() ?? {}), ...part })
 // `${repo}/${lane}` showing every commit, `…:changes` every uncommitted file; never a lane's ⋯ menu, nor a repository's
 // agents, left open by a page before.
 const expanded = new Set((host.recall()?.expanded ?? []).filter((key) => !key.endsWith(':more') && !key.endsWith(':agents') && !key.endsWith(':files')))
-// Which of its views each repository shows, by its id: its log (the default), or its landing order laid out whole.
+// Which of its views each repository shows, by its id: its log (the default), its landing order laid out whole, or
+// Approach, every lane by how near main it is and whom it waits on. Approach needs the width, so a narrow column has the log.
 const views = new Map(Object.entries(host.recall()?.views ?? {}))
-const viewIn = (repoId) => (views.get(repoId) === 'landing' ? 'landing' : 'log')
+const viewIn = (repoId) => {
+    const view = views.get(repoId)
+    return view === 'landing' || (view === 'approach' && !compact()) ? view : 'log'
+}
 const showView = (repoId, view) => {
     if (viewIn(repoId) === view) return
     views.set(repoId, view)
     keep({ views: Object.fromEntries(views) })
     // A commit chosen in a log no longer drawn goes with it.
-    if (view === 'landing' && selected?.repo === repoId) selected = null
+    if (view !== 'log' && selected?.repo === repoId) selected = null
     // The other view, drawn whole and faded in as one, rather than as what changed from the view before: the log, kept
     // out of sight, was read at the page's corner and slid in from there, and the landing table faded out over it.
     motion.hush()
     draw(true)
     const kept = sections.get(repoId)
-    if (kept) for (const part of view === 'landing' ? [kept.landing] : [kept.log, kept.settled]) motion.fadeIn(part)
+    if (kept) for (const part of view === 'log' ? [kept.log, kept.settled] : [kept[view]]) motion.fadeIn(part)
 }
 // `${repo}/${lane}` folded to its name row: its files, commits and facts kept out of the way until it is unfolded.
 const folded = new Set(host.recall()?.folded ?? [])
@@ -1281,7 +1285,7 @@ const agentsMenu = (repo) => {
 
 /** The agents alone, drawn again where they are: they change every few seconds while one works, and a whole page
     drawn again under a pointer loses a click. */
-const drawAgents = () => moving(redrawAgents)
+const drawAgents = () => (approachMoved() ? draw(true) : moving(redrawAgents))
 const redrawAgents = () => {
     for (const row of document.querySelectorAll('.agents[data-agents]')) {
         const at = row.dataset.agents.indexOf('/')
@@ -3157,25 +3161,85 @@ const landNextOf = (repo) => {
     const next = ready ? repo.lanes.find((lane) => lane.name === ready.lanes[0].name) : null
     if (!next) return []
     const busy = busyIn(repo.id)
+    // Asked in Approach where that is what is showing, and in the log from the other views.
+    const asking = (then) => () => {
+        if (viewIn(repo.id) === 'approach') { approachChosen.set(repo.id, next.name); then(); return }
+        showView(repo.id, 'log'); then(); focusLane(repo.id, next.name)
+    }
     if (!byPullRequest(repo)) {
         const block = landBlockOf(repo, next)
         return [iconButton('land', `Land ${next.name}…`, {
             class: `btn${block ? '' : ' primary'}`, disabled: busy || Boolean(block),
             title: block ?? `Check that ${next.name} can land, then ask: it is ready, and first among any it collides with`,
-            onclick: () => { showView(repo.id, 'log'); check(repo, next, 'land'); focusLane(repo.id, next.name) }
+            onclick: asking(() => check(repo, next, 'land'))
         })]
     }
     // Where main lands by pull request, the first ready lane whose pull request may be merged.
     return prStepOf(repo, next)?.next === 'merge' ? [iconButton('land', `Merge ${next.name}…`, {
         class: 'btn primary', disabled: busy, title: `Merge #${next.pull.number} on GitHub: it is approved, and first among any it collides with`,
-        onclick: () => { showView(repo.id, 'log'); pending.set(`${repo.id}/${next.name}`, { verb: 'merge', stage: 'confirm' }); draw(true); focusLane(repo.id, next.name) }
+        onclick: asking(() => { pending.set(`${repo.id}/${next.name}`, { verb: 'merge', stage: 'confirm' }); draw(true) })
     })] : []
 }
 
 /**
- * A repository's two views, as tabs over its log: its log, and the landing order laid out whole. The Landing tab counts
- * each of the landing order's groups in its colour (1 ready, 2 to verify, …), and Land next stands at the row's end: the
- * one line of the landing order that stood over the log said no more than that (the owner, 20 Oct).
+ * Approach: every lane placed by two facts and no estimate (the owner, 9 Nov 2026). How far it has come, from what git and
+ * the queue say of it (only Verifying moves within a stage, since only its steps are real; nothing can know how far
+ * through a task an agent is), and whether it waits on you, by the strip's own rules with one difference: a failure its
+ * agent is at work on is in hand, so it stays with the lanes getting on without you. Plain data in and out, so lanekit's
+ * tests run it as it is written here (test/page.test.mjs).
+ */
+const APPROACH_STAGES = [['started', 'Started', 0.05], ['uncommitted', 'Uncommitted', 0.22], ['committed', 'Committed', 0.43], ['verifying', 'Verifying', 0.64], ['verified', 'Verified', 0.86]]
+const APPROACH_PHASES = { rebase: -0.05, tests: 0, record: 0.05 }
+const approachOf = (repo, agents = [], jobs = []) => {
+    const live = (repo.error ? [] : repo.lanes).filter((lane) => (lane.kind === 'working' || lane.kind === 'fresh') && !lane.aside)
+    const placed = live.map((lane) => {
+        const theirs = agents.filter((agent) => agent.repo === repo.id && agent.lane === lane.name)
+        const busy = theirs.filter((agent) => agent.state === 'thinking' || agent.state === 'running')
+        const press = jobs.filter((job) => job.state === 'running' && job.repo === repo.id && job.lane === lane.name)
+        const gating = press.find((job) => job.verb === 'gate')
+        // An agent verifying through its tool is a verification too, with no steps to read.
+        const verifying = gating || (!lane.dirty && busy.some((agent) => /(^|_)(verify|gate)$/.test(agent.tool ?? '')))
+        const stage = verifying ? 'verifying' : lane.dirty ? 'uncommitted' : !(lane.ahead > 0) ? 'started'
+            : lane.queue?.green && lane.queue.fullGreen !== false ? 'verified' : 'committed'
+        const phase = gating ? gating.verify?.phase ?? 'tests' : null
+        const failed = stage === 'verifying' ? null
+            : lane.gate?.current && lane.gate.result === 'failed' ? 'verification'
+                : lane.full?.current && lane.full.result === 'failed' && !lane.review ? 'full suite' : null
+        const waits = theirs.some((agent) => agent.state === 'needs-you') ? 'agent'
+            : failed && !busy.length ? 'failed'
+                // Not while it is being verified: the queue can call it green a moment before the press has ended.
+                : stage !== 'verifying' && lane.queue?.verdict === 'land now' && !lane.review ? 'ready' : null
+        return {
+            name: lane.name, stage, phase, failed, waits,
+            at: APPROACH_STAGES.find(([id]) => id === stage)[2] + (APPROACH_PHASES[phase] ?? 0),
+            atWork: busy.length > 0 || press.length > 0,
+            open: stage === 'started' || stage === 'uncommitted',
+            // A review lane is somebody else's pull request: it never lands from here.
+            toMain: !lane.review
+        }
+    }).sort((a, b) => a.name.localeCompare(b.name))
+    const place = (name) => live.find((lane) => lane.name === name)?.queue?.position ?? 0
+    const pairs = live.flatMap((lane) => (lane.queue?.collisions ?? [])
+        .filter((collision) => lane.name < collision.lane && live.some((other) => other.name === collision.lane))
+        .map((collision) => (place(lane.name) <= place(collision.lane)
+            ? { first: lane.name, then: collision.lane, paths: collision.paths }
+            : { first: collision.lane, then: lane.name, paths: collision.paths })))
+    return { up: placed.filter((entry) => entry.waits), down: placed.filter((entry) => !entry.waits), pairs }
+}
+
+/** The lane chosen in each repository's Approach, for its details under the field; what was drawn, to know when it moved. */
+const approachChosen = new Map()
+const approachDrawn = new Map()
+const approachSaid = (plan) => JSON.stringify([plan.up, plan.down].map((band) => band.map((one) => [one.name, one.stage, one.phase, one.waits, one.atWork, one.failed])))
+const approachNow = (repo) => approachOf(repo, current?.agents ?? [], current?.jobs ?? [])
+/** An agent's word changes a lane's place, and agents alone are drawn apart from the page: whether that has happened here. */
+const approachMoved = () => (current?.repos ?? []).some((repo) => !repo.error && sections.has(repo.id) && viewIn(repo.id) === 'approach' && approachDrawn.get(repo.id) !== approachSaid(approachNow(repo)))
+
+/**
+ * A repository's three views, as tabs over its log: its log, the landing order laid out whole, and Approach. The Landing
+ * tab counts each of the landing order's groups in its colour (1 ready, 2 to verify, …), Approach what waits on you, and
+ * Land next stands at the row's end: the one line of the landing order that stood over the log said no more than that
+ * (the owner, 20 Oct).
  */
 const viewTabs = (repo) => {
     if (repo.error) return []
@@ -3193,29 +3257,32 @@ const viewTabs = (repo) => {
                 groups.map((group) => el('span', {
                     class: 'view-count', 'data-verdict': group.verdict, title: `${group.lanes.length} ${group.label.toLowerCase()}: ${group.lanes.map((item) => item.name).join(', ')}`,
                     'data-anim': `${repo.id}:view-count:${group.verdict}`, 'data-sig': group.lanes.length
-                }, el('span', { class: `queue-dot ${VERDICT_TONES[group.verdict] ?? 'quiet'}`, 'aria-hidden': 'true' }), el('span', { class: 'n', text: String(group.lanes.length) }))))),
+                }, el('span', { class: `queue-dot ${VERDICT_TONES[group.verdict] ?? 'quiet'}`, 'aria-hidden': 'true' }), el('span', { class: 'n', text: String(group.lanes.length) })))),
+            compact() ? null : tab('approach', 'Approach', 'Every lane by how close it is to main, and whether it waits on you', approachCount(repo))),
         el('span', { class: 'grow' }),
         landNextOf(repo))]
 }
 
 /** The one thing to do next for a lane in the landing order, pressed from its row: done in the log, where the lane's
     question is asked, so the log is shown and the lane brought into view. */
-const landingStep = (repo, lane) => {
+const landingStep = (repo, lane, here = false) => {
     const key = `${repo.id}/${lane.name}`
     const busy = busyIn(repo.id) || Boolean(lane.pending)
     const inLog = (then = null) => () => { showView(repo.id, 'log'); then?.(); focusLane(repo.id, lane.name) }
-    const ask = (verb) => inLog(() => { pending.set(key, { verb, stage: 'confirm' }); draw(true) })
+    // From Approach, what is only a question is asked there, under the field; the rest needs the log.
+    const asking = here ? (then = null) => () => { approachChosen.set(repo.id, lane.name); then?.(); draw(true) } : inLog
+    const ask = (verb) => asking(() => { pending.set(key, { verb, stage: 'confirm' }); draw(true) })
     const show = () => el('button', { type: 'button', class: 'btn link', text: 'Show', title: `${lane.name} in the log`, onclick: inLog() })
     if (lane.pending || lane.operation || prStepOf(repo, lane)?.next) return show()
     switch (lane.queue?.verdict) {
         case 'land now': {
             if (byPullRequest(repo) || lane.review) return show()
             const block = landBlockOf(repo, lane)
-            return iconButton('land', 'Land…', { class: `btn${block ? '' : ' primary'}`, disabled: busy || Boolean(block), title: block ?? `Check that ${lane.name} can land, then ask, in the log`, onclick: inLog(() => check(repo, lane, 'land')) })
+            return iconButton('land', 'Land…', { class: `btn${block ? '' : ' primary'}`, disabled: busy || Boolean(block), title: block ?? `Check that ${lane.name} can land, then ask${here ? '' : ', in the log'}`, onclick: asking(() => check(repo, lane, 'land')) })
         }
         case 'gate now': {
             const block = gateBlockOf(lane)
-            return iconButton('gate', 'Verify…', { class: `btn${block ? '' : ' primary'}`, disabled: busy || Boolean(block), title: block ?? 'Rebase onto the integration branch, run the tier this lane earns, and record the result: asked in the log', onclick: ask('gate') })
+            return iconButton('gate', 'Verify…', { class: `btn${block ? '' : ' primary'}`, disabled: busy || Boolean(block), title: block ?? `Rebase onto the integration branch, run the tier this lane earns, and record the result${here ? '' : ': asked in the log'}`, onclick: ask('gate') })
         }
         case 'commit first':
             return iconButton('plus', 'Commit…', { class: 'btn', disabled: busy, title: `Commit what is uncommitted in ${lane.name}, in the details beside the log`, onclick: inLog(() => select({ repo: repo.id, lane: lane.name, form: 'commit' })) })
@@ -3289,6 +3356,207 @@ const landingOf = (repo) => {
             head('empty', 'Not in the order yet', rest.length),
             rest.map((lane) => landingRow(repo, lane))) : null)]
 }
+
+/** How many lanes wait on you, on Approach's tab, while any does: not keyed, or the last going would leave a copy of the tab fading over it. */
+const approachCount = (repo) => {
+    const waiting = repo.error ? 0 : approachNow(repo).up.length
+    return waiting ? el('span', { class: 'view-waiting n', title: `${plural(waiting, 'lane')} waiting on you`, text: String(waiting) }) : null
+}
+
+/** A lane's state in Approach: the log's words, but for a verification under way and a failure, which it says outright. */
+const approachWords = (repo, lane, entry) => {
+    if (entry.stage === 'verifying') {
+        const part = VERIFY_PARTS.find(([phase]) => phase === entry.phase)?.[1]
+        return ['info', part ? `Verifying · ${part}` : 'Verifying', null]
+    }
+    if (entry.failed) return ['risk', entry.failed === 'full suite' ? `${fullSuiteName(repo)} failed` : 'Verification failed', landBlockOf(repo, lane)]
+    const step = prStepOf(repo, lane)
+    return lane.pending ? ['info', lane.pending, null] : step ? [step.tone, step.word, step.detail] : statusOf(repo, lane)
+}
+
+/** The one thing to do on a lane waiting on you, on its line: its agent's terminal (in the editor), or its next step. */
+const approachStep = (repo, lane, entry) => {
+    if (entry.waits !== 'agent') return entry.waits ? landingStep(repo, lane, true) : null
+    const agent = agentsOf(repo.id, lane.name).find((one) => one.state === 'needs-you')
+    return host.inEditor && agent ? el('button', { type: 'button', class: 'btn primary', text: 'Open its terminal', title: 'Answer it there', onclick: () => openIn('agent-terminal', { repo: repo.path, key: agent.key }) }) : null
+}
+
+/** A lane on the field: its line as far as it has come, its ring there, and its words riding with the ring. */
+const approachRow = (repo, entry, chosen) => {
+    const lane = repo.lanes.find((candidate) => candidate.name === entry.name)
+    const key = `${repo.id}/${lane.name}`
+    const [tone, word, detail] = approachWords(repo, lane, entry)
+    const choose = () => { approachChosen.set(repo.id, lane.name); draw(true) }
+    const said = state(tone, word, `small${entry.atWork ? ' busy' : ''}`)
+    if (detail) said.title = detail
+    const row = el('li', {
+        class: `approach-lane${chosen ? ' chosen' : ''}`, 'data-hue': hueName(repo, lane.name), 'data-approach': key, 'data-row': `approach:${key}`, tabindex: '0',
+        'data-stage': entry.stage, 'data-waits': entry.waits ?? '', 'data-anim': `${key}:approach`
+    },
+        el('span', { class: 'approach-trail', 'aria-hidden': 'true' }),
+        el('span', {
+            class: `approach-ring${entry.atWork ? ' at-work' : ''}${entry.open ? ' open' : ''}${entry.waits === 'agent' ? ' needs-you' : ''}${entry.failed ? ' failed' : ''}`,
+            'aria-hidden': 'true', 'data-anim': `${key}:approach-ring`
+        }),
+        el('div', { class: 'approach-words', 'data-anim': `${key}:approach-words` },
+            el('div', { class: 'approach-head' },
+                el('button', { type: 'button', class: 'tag lane-name', 'data-hue': hueName(repo, lane.name), text: lane.name, title: `${portOf(lane)}\nIts files and next step, under the field`, onclick: choose }),
+                said, approachStep(repo, lane, entry)),
+            agentsRow(repo, lane.name, 'approach:')))
+    row.style.setProperty('--at', entry.at)
+    // Its words go from the right of its ring to the left of it as it comes across, so they never leave the field.
+    row.style.setProperty('--slide', Math.min(1, entry.at / 0.9))
+    row.addEventListener('click', (event) => { if (!event.target.closest('button, a')) choose() })
+    row.addEventListener('keydown', (event) => { if (event.target === row && event.key === 'Enter') { event.preventDefault(); choose() } })
+    return row
+}
+
+/** What is known of the chosen lane, under the field: its files, those it collides on, its next step and any question. */
+const approachDetails = (repo, plan, name) => {
+    const lane = repo.lanes.find((candidate) => candidate.name === name)
+    const entry = [...plan.up, ...plan.down].find((one) => one.name === name)
+    if (!lane || !entry) return null
+    const key = `${repo.id}/${name}`
+    const [tone, word, detail] = approachWords(repo, lane, entry)
+    const clash = new Map((lane.queue?.collisions ?? []).flatMap((collision) => collision.paths.map((file) => [file, collision.lane])))
+    const files = lane.queue?.files ?? []
+    const order = plan.pairs.filter((pair) => pair.first === name || pair.then === name)
+    const waiting = pending.get(key)
+    // Only what is a question: what is typed into a form, and a rebase's files, have their place in the log.
+    const asked = waiting && ['gate', 'land', 'merge', 'rebase'].includes(waiting.verb) ? confirmOf(repo, lane, key) : null
+    const step = landingStep(repo, lane, true)
+    return el('div', { class: 'approach-details', 'data-hue': hueName(repo, name), 'data-anim': `${repo.id}:approach-details` },
+        el('div', {},
+            el('p', { class: 'approach-title' }, el('span', { class: 'tag lane-name', 'data-hue': hueName(repo, name), text: name }), state(tone, word, 'small')),
+            lane.stack?.[0] ? el('p', { class: 'approach-note', text: lane.stack[0].subject }) : null,
+            gateOf(repo, lane) ? el('p', { class: 'approach-note' }, gateOf(repo, lane)) : null),
+        el('div', {},
+            el('h4', { text: 'What it changes' }),
+            files.length ? el('ul', { class: 'approach-files' }, files.slice(0, 8).map((file) => el('li', {},
+                el('span', { class: 'mono', text: file }),
+                clash.has(file) ? el('span', { class: 'approach-clash', text: `conflicts with ${clash.get(file)}` }) : null))) : el('p', { class: 'approach-note', text: 'Nothing yet' }),
+            files.length > 8 ? el('p', { class: 'approach-note', text: `and ${plural(files.length - 8, 'more file')}` }) : null),
+        el('div', {},
+            el('h4', { text: 'Next' }),
+            el('div', { class: 'approach-acts' }, step.textContent === 'Show' ? null : step,
+                el('button', { type: 'button', class: 'btn link', text: 'Show in the log', onclick: () => { showView(repo.id, 'log'); focusLane(repo.id, name) } })),
+            asked ?? [
+                order.map((pair) => el('p', { class: 'approach-note', text: `${pair.first} lands first, then ${pair.then}: they conflict in ${pair.paths.slice(0, 2).join(', ')}${pair.paths.length > 2 ? ` and ${pair.paths.length - 2} more` : ''}.` })),
+                detail ? el('p', { class: 'approach-note', text: detail }) : null
+            ]))
+}
+
+/** Approach, drawn: where each lane is, between Started and main, in the band of whom it waits on. */
+const approachField = (repo) => {
+    if (repo.error) return []
+    const plan = approachNow(repo)
+    approachDrawn.set(repo.id, approachSaid(plan))
+    const all = [...plan.up, ...plan.down]
+    if (!all.length) return [el('p', { class: 'muted landing-empty', text: 'No lanes yet: a new lane is made from a commit in the log.' })]
+    const remembered = approachChosen.get(repo.id)
+    const chosen = all.some((one) => one.name === remembered) ? remembered : all[0].name
+    const band = (id, heading, entries, none) => el('section', { class: `approach-band ${id}`, 'aria-label': heading },
+        el('h3', {}, heading, entries.length ? el('span', { class: 'n', text: String(entries.length) }) : null),
+        entries.length ? el('ol', { class: 'approach-rows' }, entries.map((entry) => approachRow(repo, entry, entry.name === chosen)))
+            : el('p', { class: `approach-none ${id}`, text: none }))
+    const stations = el('div', { class: 'approach-stations' }, APPROACH_STAGES.map(([, word, at]) => {
+        const station = el('span', { text: word })
+        station.style.setProperty('--at', at)
+        return station
+    }))
+    const commitWords = (commit) => (mergedOf(commit) ? commit.brought?.commits?.[0]?.subject ?? '' : commit.subject)
+    const full = repo.fullSuite?.main
+    const main = el('div', { class: 'approach-main' },
+        el('div', { class: 'approach-stations main-name' }, el('span', { class: 'tag', text: repo.integrationBranch })),
+        el('span', { class: 'approach-next', 'aria-hidden': 'true', title: 'Where the next lane to land joins' }),
+        el('ol', { class: 'approach-commits' }, (repo.spine ?? []).slice(0, 4).map((commit) => el('li', { title: aboutCommit(commit), 'data-anim': `${repo.id}:approach@${commit.sha}` },
+            mergedOf(commit) ? el('span', { class: 'approach-landed' }, 'Landed ', mergedTag(repo, commit)) : null,
+            el('span', { class: 'approach-subject', text: commitWords(commit) }),
+            el('span', { class: 'when', text: short(commit.at) })))),
+        full?.running ? state('info', 'Full suite running', 'small')
+            : full?.last ? state(full.last.result === 'failed' ? 'risk' : 'done', fullWordsOf(repo, full.last, full.last.result), 'small') : null)
+    return [
+        el('div', { class: 'approach-grid' },
+            el('div', { class: 'approach-field' }, stations,
+                band('up', 'Waiting on you', plan.up, 'Nothing waits on you.'),
+                band('down', 'Getting on without you', plan.down, 'Nothing else is under way.')),
+            main),
+        approachDetails(repo, plan, chosen)
+    ]
+}
+
+/**
+ * What joins things across the field, drawn over it once it is laid out: a dotted line from each ring to where main takes
+ * the next lane, and between two lanes that collide a dashed one, with an arrow at the lane that lands first and the file
+ * they conflict in. It goes down from the upper ring and into the lower one from under its line, so it passes clear of
+ * that lane's words.
+ */
+let approachMarks = 0
+const drawApproachLines = () => {
+    for (const [id, kept] of sections) {
+        const holder = kept.approach
+        for (const old of holder.querySelectorAll(':scope > .approach-lines, :scope > .approach-pill')) old.remove()
+        const repo = current?.repos.find((candidate) => candidate.id === id)
+        const next = holder.querySelector('.approach-next')
+        if (holder.hidden || !repo || repo.error || !next) continue
+        const box = holder.getBoundingClientRect()
+        const plan = approachNow(repo)
+        const rows = new Map([...holder.querySelectorAll('[data-approach]')].map((row) => [row.dataset.approach.slice(id.length + 1), row]))
+        const placeOf = (name) => {
+            const row = rows.get(name)
+            if (!row) return null
+            const ring = row.querySelector('.approach-ring').getBoundingClientRect()
+            return { x: ring.left + ring.width / 2 - box.left, y: ring.top + ring.height / 2 - box.top, words: row.querySelector('.approach-words').getBoundingClientRect().left - box.left }
+        }
+        const field = holder.querySelector('.approach-field').getBoundingClientRect()
+        const end = next.getBoundingClientRect()
+        const [mainX, mainY] = [end.left + end.width / 2 - box.left, end.top + end.height / 2 - box.top]
+        const lastStraight = APPROACH_STAGES[APPROACH_STAGES.length - 1][2] * field.width + field.left - box.left - 30
+        const svg = svgEl('svg', { class: 'approach-lines', width: Math.ceil(box.width), height: Math.ceil(box.height), 'aria-hidden': 'true' })
+        const mark = `approach-arrow-${++approachMarks}`
+        const defs = svgEl('defs')
+        const marker = svgEl('marker', { id: mark, viewBox: '0 0 8 8', refX: 6, refY: 4, markerWidth: 6, markerHeight: 6, orient: 'auto-start-reverse' })
+        marker.append(svgEl('path', { d: 'M0 0 L8 4 L0 8 z', class: 'approach-arrow' }))
+        defs.append(marker)
+        svg.append(defs)
+        for (const entry of [...plan.up, ...plan.down]) {
+            const at = placeOf(entry.name)
+            if (!at || !entry.toMain) continue
+            const from = Math.max(at.x, lastStraight)
+            svg.append(svgEl('path', {
+                class: 'approach-ahead', 'data-hue': hueName(repo, entry.name),
+                d: `M ${at.x} ${at.y} L ${from} ${at.y} C ${from + (mainX - from) * 0.6} ${at.y}, ${from + (mainX - from) * 0.55} ${mainY}, ${mainX} ${mainY}`
+            }))
+        }
+        const pills = []
+        for (const pair of plan.pairs) {
+            const [first, then] = [placeOf(pair.first), placeOf(pair.then)]
+            if (!first || !then) continue
+            const firstOnTop = first.y < then.y
+            const [upper, lower] = firstOnTop ? [first, then] : [then, first]
+            const bend = Math.max(10, lower.words - 16)
+            const [x0, y0, x1, y1] = [upper.x, upper.y + 9, lower.x - 8, lower.y + 7]
+            svg.append(svgEl('path', {
+                class: 'approach-tether', [firstOnTop ? 'marker-start' : 'marker-end']: `url(#${mark})`,
+                d: `M ${x0} ${y0} C ${(upper.x + bend) / 2} ${y0 + Math.min(46, (y1 - y0) * 0.45)}, ${bend} ${y1 + 9}, ${x1} ${y1}`
+            }))
+            const pill = el('button', {
+                type: 'button', class: 'approach-pill', tabindex: '-1', 'data-pair': `${pair.first}|${pair.then}`,
+                text: `${pair.paths[0].split('/').pop()}${pair.paths.length > 1 ? ` +${pair.paths.length - 1}` : ''}`,
+                title: `${pair.first} lands first, then ${pair.then}. They conflict in:\n${pair.paths.join('\n')}`,
+                onclick: () => { approachChosen.set(id, pair.then); draw(true) }
+            })
+            pills.push([pill, lower])
+        }
+        holder.append(svg)
+        for (const [pill, lower] of pills) {
+            holder.append(pill)
+            pill.style.left = `${Math.max(4, lower.words - pill.offsetWidth - 6)}px`
+            pill.style.top = `${lower.y - 34}px`
+        }
+    }
+}
+window.addEventListener('resize', () => drawApproachLines())
 
 // A collision drawn: a bracket in the log's right margin from one lane's card to the other's.
 const SVG_NS = 'http://www.w3.org/2000/svg'
@@ -3733,10 +4001,12 @@ const sectionFor = (repo) => {
         head: el('div', part('head')),
         queue: el('div', { class: 'queue-row', ...part('queue') }),
         landing: el('div', { class: 'landing', 'data-rows': `landing:${repo.id}`, ...part('landing') }),
+        // Not keyed child by child: what joins its lanes is drawn over it after each drawing, and is not to fade in each time.
+        approach: el('div', { class: 'approach', 'data-rows': `approach:${repo.id}`, 'data-anim': `${repo.id}:approach-view` }),
         log: (() => { const log = el('ol', { class: 'log', 'data-rows': `log:${repo.id}`, 'data-anim-scope': `${repo.id}:log`, 'data-anim-kids': true }); listenForDrops(log); return log })(),
         settled: el('div', { 'data-rows': `settled:${repo.id}`, ...part('settled') })
     }
-    kept.root.append(kept.head, kept.queue, kept.landing, kept.log, kept.settled)
+    kept.root.append(kept.head, kept.queue, kept.landing, kept.approach, kept.log, kept.settled)
     sections.set(repo.id, kept)
     return kept
 }
@@ -3815,14 +4085,16 @@ const drawPage = () => {
     shown.forEach((repo, index) => {
         const kept = sectionFor(repo)
         kept.head.replaceChildren(...headOf(repo))
-        // The log, or the landing order laid out whole: the log is drawn either way, kept out of sight, so it comes
-        // back as it was and nothing in it fades in again.
-        const landing = viewIn(repo.id) === 'landing'
+        // The log, the landing order laid out whole, or Approach: the log is drawn either way, kept out of sight, so it
+        // comes back as it was and nothing in it fades in again.
+        const view = viewIn(repo.id)
         kept.queue.replaceChildren(...viewTabs(repo))
-        kept.landing.hidden = !landing
-        kept.landing.replaceChildren(...(landing ? landingOf(repo) : []))
-        kept.log.hidden = landing
-        kept.settled.hidden = landing
+        kept.landing.hidden = view !== 'landing'
+        kept.landing.replaceChildren(...(view === 'landing' ? landingOf(repo) : []))
+        kept.approach.hidden = view !== 'approach'
+        kept.approach.replaceChildren(...(view === 'approach' ? approachField(repo) : []))
+        kept.log.hidden = view !== 'log'
+        kept.settled.hidden = view !== 'log'
         kept.log.replaceChildren(...logOf(viewOf(repo)))
         // Main pulled, fetched or pushed: a light runs down its line, as down a lane's while something runs in it.
         kept.log.classList.toggle('working', (current.jobs ?? []).some((job) => job.state === 'running' && job.repo === repo.id && !job.lane))
@@ -3854,6 +4126,7 @@ const drawPage = () => {
         if (again) { again.focus({ preventScroll: true }); try { again.setSelectionRange(...caret) } catch { /* a field with no caret */ } }
     }
     drawCollisions()
+    drawApproachLines()
     stickQueues()
     markPointer()
 }
@@ -3953,7 +4226,7 @@ const focusAgain = (at) => {
 
 const KEYS = [
     ['Tab', 'into a list (the log, Home, the switcher, the landing table) at the row last in focus there, then that row\'s buttons, then on'],
-    ['j  ↓', 'the next row: a lane or a commit'], ['k  ↑', 'the row before'], ['←  →', 'the switcher\'s tabs, Log and Landing, Home\'s cards'],
+    ['j  ↓', 'the next row: a lane or a commit'], ['k  ↑', 'the row before'], ['←  →', 'the switcher\'s tabs, Log, Landing and Approach, Home\'s cards'],
     ['Enter', host.inEditor ? 'a lane\'s changes; a commit\'s details' : 'a lane\'s newest commit\'s details; a commit\'s'], ['Space', 'fold a lane; choose a commit'],
     ['g  v', 'verify it'], ['l', 'land it, after a check'], ['r', 'rebase it onto main'], ['p', 'push it, or pull what origin has of it that it lacks'],
     ...(host.inEditor ? [['o', 'its terminal: yours moves to it, and the files you have open reopen from it'], ['a', 'start an agent in it']] : []),
@@ -3969,12 +4242,12 @@ const toggleKeys = (show = keysPanel.hidden) => { if (show) motion.appear(keysPa
 $('updated').before(el('button', { type: 'button', class: 'btn link keys-toggle', text: 'Keys', title: 'What the keyboard does here (?)', onclick: () => toggleKeys() }))
 
 const laneInFocus = () => {
-    const node = document.activeElement?.closest?.('li[data-key]')
+    const node = document.activeElement?.closest?.('li[data-key], li[data-approach]')
     if (!node) return null
-    const [repoId, ...rest] = node.dataset.key.split('/')
+    const [repoId, ...rest] = (node.dataset.key ?? node.dataset.approach).split('/')
     const repo = current?.repos.find((candidate) => candidate.id === repoId)
     const lane = repo?.lanes.find((candidate) => candidate.name === rest.join('/'))
-    return repo && lane ? { repo, lane, key: node.dataset.key } : null
+    return repo && lane ? { repo, lane, key: node.dataset.key ?? node.dataset.approach, approach: 'approach' in node.dataset } : null
 }
 document.addEventListener('keydown', (event) => {
     if (event.defaultPrevented || event.metaKey || event.ctrlKey || event.altKey) return
@@ -4006,6 +4279,11 @@ document.addEventListener('keydown', (event) => {
     }
     if (key === 'f' && repo) { press({ repo: repo.id, verb: 'fetch' }); return done() }
     if (!here) return
+    // On Approach's field a key asks what can be asked there; the rest of a lane's keys are the log's.
+    if (here.approach) {
+        if (!['g', 'v', 'l'].includes(key)) return
+        approachChosen.set(here.repo.id, here.lane.name)
+    }
     const { lane } = here
     const confirm = (verb) => { pending.set(here.key, { verb, stage: 'confirm' }); draw(true) }
     // A key does what its button would, and where the button is held, says why instead.
@@ -4036,8 +4314,17 @@ document.addEventListener('keydown', (event) => {
 let wantFocus = null
 const focusLane = (repoId, laneName) => {
     if (shownId() && shownId() !== repoId && current?.repos.some((repo) => repo.id === repoId)) showRepo(repoId)
-    // A lane is brought into view in the log: from the landing view, the log is shown first.
-    if (viewIn(repoId) === 'landing') { wantFocus = { repo: repoId, lane: laneName }; showView(repoId, 'log'); return }
+    // On Approach, a lane on the field is chosen where it is.
+    if (viewIn(repoId) === 'approach') {
+        const row = [...document.querySelectorAll('[data-approach]')].find((candidate) => candidate.dataset.approach === `${repoId}/${laneName}`)
+        if (row) {
+            approachChosen.set(repoId, laneName)
+            draw(true)
+            return
+        }
+    }
+    // A lane is brought into view in the log: from the other views, the log is shown first.
+    if (viewIn(repoId) !== 'log') { wantFocus = { repo: repoId, lane: laneName }; showView(repoId, 'log'); return }
     const key = `${repoId}/${laneName}`
     const node = [...document.querySelectorAll('[data-key]')].find((candidate) => candidate.dataset.key === key)
     if (!node) { wantFocus = { repo: repoId, lane: laneName }; return }
