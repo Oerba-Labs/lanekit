@@ -2,7 +2,7 @@
 /**
  * Run a project's full suite on main, in a scratch copy, and record it in the main checkout (lib/full.mjs).
  *
- *     node <lanekit>/dev/full.mjs [--sha <commit>] [--why nightly|after-land] [--landed <lane>] [--wait] [--force] [--log <file>]
+ *     node <lanekit>/dev/full.mjs [--sha <commit>] [--why nightly|weekly|after-land] [--scheduled] [--landed <lane>] [--wait] [--force] [--log <file>]
  *
  * WHO RUNS THIS. `lane nightly`, typed or started by its LaunchAgent or crontab line at `gate.full.at`; and `lane land`,
  * for a project whose full suite runs after-land, detached, once the land has merged (`--why after-land`). An after-land
@@ -17,6 +17,10 @@
  * ends there, saying so, and `lanes` shows the void run and, a day and a half on, FULL SUITE OVERDUE. An after-land run
  * has the same bound: followMain settles a commit on a verdict, or on that many void runs of it. While it runs on a Mac the machine is held awake (caffeinate).
  *
+ * `--scheduled` IS THE SCHEDULE'S OWN, for a weekly full suite or one with `again`: it runs only when the period's run has
+ * not counted and it is within an hour after `at` or `again` (lib/full.mjs, scheduledTurnOf), and otherwise says why in
+ * the log and exits 0; with `again`, a void run is left to the next of those times rather than made again at once.
+ *
  * Run from anywhere in the repository, a lane included: the main checkout is found from it, and its config is read.
  * It exits 0 when the suite passed, or there was nothing to run (main's commit passed already, or another run holds the
  * scratch copy); 1 when it failed or could not start; 3 when the last run was void (the machine slept through it).
@@ -25,8 +29,9 @@
 import path from 'node:path'
 
 import { loadConfig } from '../lib/config.mjs'
-import { followMain, fullOf, fullResultLines, FULL_ATTEMPTS, runFullOnMain } from '../lib/full.mjs'
+import { followMain, fullOf, fullResultLines, FULL_ATTEMPTS, runFullOnMain, scheduledTurnOf } from '../lib/full.mjs'
 import { mainRepoFrom } from '../lib/lanes.mjs'
+import { listRuns } from '../lib/runs.mjs'
 
 const DIM = '\x1b[2m'
 const RED = '\x1b[31m'
@@ -41,8 +46,8 @@ const log = (message) => console.log(`${DIM}[full ${elapsed().padStart(4)}]${OFF
 const argv = process.argv.slice(2)
 const flag = (name) => (argv.includes(name) ? argv[argv.indexOf(name) + 1] : undefined)
 const why = flag('--why') ?? 'nightly'
-if (!['nightly', 'after-land'].includes(why)) {
-    console.error(`\n${RED}  --why is nightly or after-land, not "${why}"${OFF}\n`)
+if (!['nightly', 'weekly', 'after-land'].includes(why)) {
+    console.error(`\n${RED}  --why is nightly, weekly or after-land, not "${why}"${OFF}\n`)
     process.exit(2)
 }
 
@@ -72,7 +77,7 @@ const said = (record) => {
     if (record.result === 'passed') return banner('FULL SUITE PASSED', GREEN, `${first}  ·  ${elapsed()}`)
     if (record.result === 'void') {
         banner('FULL SUITE VOID', YELLOW, `${first}  ·  ${elapsed()}`)
-        console.log(`  The machine slept through it, so its failures are no verdict on ${base}, and lanes does not call it red.${record.why === 'nightly' ? '' : ' lane nightly runs it again.'}\n`)
+        console.log(`  The machine slept through it, so its failures are no verdict on ${base}, and lanes does not call it red.${record.why === 'nightly' || record.why === 'weekly' ? '' : ' lane nightly runs it again.'}\n`)
         return
     }
     banner('FULL SUITE FAILED', RED, `${first}  ·  ${elapsed()}`)
@@ -103,6 +108,18 @@ if (why === 'after-land' && !argv.includes('--wait')) {
     exitWith(followed.records.at(-1))
 }
 
+// Started by a schedule that asks (weekly, or with `again`): only when the period's run has not counted, and only near
+// one of its times, so a job launchd starts late on waking does not take the machine in somebody's working morning.
+const full = fullOf(config)
+const scheduled = argv.includes('--scheduled')
+if (scheduled && full && (full.when === 'nightly' || full.when === 'weekly')) {
+    const turn = scheduledTurnOf({ full, runs: listRuns(mainRepo), config, mainRepo })
+    if (!turn.go) {
+        log(`not run: ${turn.why}`)
+        process.exit(0)
+    }
+}
+
 const once = () => runFullOnMain({
     mainRepo, config, why,
     sha: flag('--sha'),
@@ -115,7 +132,13 @@ const once = () => runFullOnMain({
 
 let done = await once()
 // A nightly run the machine slept through is made again, within FULL_ATTEMPTS: the sleep was the machine's, not main's.
-for (let attempt = 1; why === 'nightly' && done.record?.result === 'void'; attempt++) {
+// One the schedule started with an `again` is left to that time instead: made at once, it would run when the machine
+// woke, which is somebody's morning.
+for (let attempt = 1; (why === 'nightly' || why === 'weekly') && done.record?.result === 'void'; attempt++) {
+    if (scheduled && full?.again) {
+        log(`${YELLOW}the machine slept through it: it is made again within an hour after ${full.again}, or after ${full.at}, whichever comes first with the machine awake${OFF}`)
+        break
+    }
     if (attempt >= FULL_ATTEMPTS) {
         log(`${YELLOW}void on ${attempt === 1 ? 'its one attempt' : `all ${attempt} attempts`}: the machine slept through ${attempt === 1 ? 'it' : 'each'}, so it is not run again tonight${OFF}`)
         break

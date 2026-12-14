@@ -22,8 +22,8 @@ import path from 'node:path'
 
 import { configFor, loadConfig } from '../lib/config.mjs'
 import {
-    askYes, cronLineFor, fullLabelOf, fullOf, isRealLaunchAgents, jobFor, kitRefusal, labelFor, mainFullLines, mainFullOf,
-    nodeWarningLines, platformOf, plistFor, plistPathFor, startAfterLand
+    askYes, cronLineFor, fullLabelOf, fullOf, isRealLaunchAgents, isScheduled, jobFor, kitRefusal, labelFor, mainFullLines, mainFullOf,
+    nodeWarningLines, platformOf, plistFor, plistPathFor, scheduleSaid, startAfterLand
 } from '../lib/full.mjs'
 import { listRuns } from '../lib/runs.mjs'
 import { ghApiNow, pushRuleFrom, pushTargetOf } from '../lib/github.mjs'
@@ -682,7 +682,7 @@ const nightly = async (here, options) => {
     const full = fullOf(config)
     if (!options.install && !options.uninstall) {
         if (!full) fail(`${config.file} has no gate.full, so nothing says what the full suite is.\n\n  The README's lane.config.json reference says how to give it one.`)
-        const ran = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), 'full.mjs'), '--why', 'nightly', ...(options.force ? ['--force'] : [])],
+        const ran = spawnSync(process.execPath, [path.join(path.dirname(new URL(import.meta.url).pathname), 'full.mjs'), '--why', full.when === 'weekly' ? 'weekly' : 'nightly', ...(options.force ? ['--force'] : [])],
             { cwd: mainRepo, stdio: 'inherit' })
         process.exit(ran.status ?? 1)
     }
@@ -711,9 +711,9 @@ const nightly = async (here, options) => {
     }
 
     if (!full) fail(`${config.file} has no gate.full: there is no full suite to schedule.`)
-    if (full.when !== 'nightly') {
+    if (!isScheduled(full)) {
         fail(`gate.full.when is "${full.when}", so the full suite runs ${full.when === 'after-land' ? 'after each land' : 'before each land, as part of verifying'}: there is nothing to run at night.\n\n` +
-            '  Make it "nightly", with an "at", to schedule it.')
+            '  Make it "nightly" or "weekly", with an "at", to schedule it.')
     }
     const job = jobFor({ mainRepo, config })
     // A lane's lanekit, named by the job, goes when the lane is swept, and the job with it: refused, the right one named.
@@ -729,7 +729,7 @@ const nightly = async (here, options) => {
     }
     if (!mac) {
         console.log(`\n  On this machine the nightly run is a crontab line, and lanekit does not edit your crontab.`)
-        console.log(`  Add this with crontab -e (${String(job.hour).padStart(2, '0')}:${String(job.minute).padStart(2, '0')} local time, each night):\n`)
+        console.log(`  Add ${job.times.length === 1 ? 'this' : 'these'} with crontab -e (${scheduleSaid(full)}, local time${job.times.length === 1 && full.when === 'nightly' ? '' : `; it starts every day at ${job.times.map(({ hour, minute }) => `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`).join(' and ')}, and the run says whether one is due`}):\n`)
         console.log(`${cronLineFor(job)}\n`)
         warned()
         return
@@ -737,7 +737,8 @@ const nightly = async (here, options) => {
     const plist = plistFor(job)
     console.log(`\n  ${options.dryRun ? 'would write' : 'writes'} ${file}:\n`)
     console.log(plist.split('\n').map((line) => `    ${line}`).join('\n'))
-    console.log(`  It runs ${fullLabelOf(full)} on ${config.integrationBranch} at ${full.at} each night, in a scratch copy, as lane nightly does,`)
+    console.log(`  It runs ${fullLabelOf(full)} on ${config.integrationBranch} ${full.when === 'nightly' && !full.again ? `at ${full.at} each night` : `${scheduleSaid(full)}`}, in a scratch copy, as lane nightly does,`)
+    if (job.times.length > 1 || full.when === 'weekly') console.log(`  launchd starts it every day at ${job.times.map(({ hour, minute }) => `${String(hour).padStart(2, '0')}:${String(minute).padStart(2, '0')}`).join(' and ')}; the run goes only when the period's has not counted, within an hour after one of those times,`)
     console.log(`  writing to ${job.log}.`)
     if (isRealLaunchAgents()) console.log(`  Then it loads it: launchctl bootstrap gui/${process.getuid()} ${file}`)
     console.log('')
