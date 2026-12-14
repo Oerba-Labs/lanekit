@@ -1053,10 +1053,10 @@ const timingsOf = (run) => {
 
 /** What the project calls its full suite, after "Full suite", where it names it ("every selftest"); nothing where not. */
 const fullLabelOf = (repo) => (repo.fullSuite?.label && repo.fullSuite.label !== 'the full suite' ? ` · ${repo.fullSuite.label}` : '')
-/** "nightly at 02:00", "after each land", "before each land". */
+/** "nightly at 02:00", "weekly on Sunday at 03:00, …", "after each land", "before each land". */
 const fullWhenOf = (repo) => {
     const when = repo.fullSuite?.when
-    return when === 'nightly' ? `nightly at ${repo.fullSuite.at}` : when === 'after-land' ? 'after each land' : when === 'before-land' ? 'before each land' : ''
+    return repo.fullSuite?.schedule ? repo.fullSuite.schedule : when === 'nightly' ? `nightly at ${repo.fullSuite.at}` : when === 'after-land' ? 'after each land' : when === 'before-land' ? 'before each land' : ''
 }
 /** A full run's words: what it said, the project's name for it, its tests' counts, how long ago. */
 const fullWordsOf = (repo, run, verb) => `Full suite ${verb}${fullLabelOf(repo)}${run.tests?.said ? ` · ${run.tests.said}` : ''}${run.at ? ` · ${ago(run.at)}` : ''}`

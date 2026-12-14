@@ -32,7 +32,7 @@ import { after, before, test } from 'node:test'
 import { loadConfig } from '../lib/config.mjs'
 import {
     agoSaid, askYes, cronLineFor, followMain, fullGreenFor, isYes, jobFor, kitRefusal, laneFullSaid, mainFullLines, mainFullOf, nodeManagerOf,
-    plistFor, runFullOnMain, scratchFor
+    periodStartOf, plistFor, runFullOnMain, scheduledTurnOf, scratchFor
 } from '../lib/full.mjs'
 import { lanes as lanesOf } from '../lib/lanes.mjs'
 import { planQueue, landBlockers } from '../lib/queue.mjs'
@@ -158,11 +158,11 @@ test('gate.full is refused, with the key it is about, where it cannot mean anyth
     }
     const steps = [step('running everything', 'true')]
     const file = path.join(dir, 'lane.config.json')
-    assert.equal(read({ when: 'weekly', steps }), `${file}: gate.full.when is "weekly": it says when the full suite runs, "nightly", "after-land" or "before-land"`)
+    assert.equal(read({ when: 'monthly', steps }), `${file}: gate.full.when is "monthly": it says when the full suite runs, "nightly", "weekly", "after-land" or "before-land"`)
     assert.match(read({ steps }), /gate\.full\.when is missing/)
     assert.equal(read({ when: 'nightly', steps }), `${file}: gate.full.at is missing: a nightly run needs the local time it starts, as "HH:MM" from "00:00" to "23:59", such as "03:00"`)
     for (const at of ['3:00', '24:00', '03:60', '03:00pm', 300]) assert.match(read({ when: 'nightly', at, steps }), /gate\.full\.at is .*: a nightly run needs the local time/, String(at))
-    assert.match(read({ when: 'after-land', at: '03:00', steps }), /gate\.full\.at is for "nightly" only: a full suite run after each land has no time of day/)
+    assert.match(read({ when: 'after-land', at: '03:00', steps }), /gate\.full\.at is for "nightly" and "weekly" only: a full suite run after each land has no time of day/)
     assert.match(read({ when: 'before-land' }), /gate\.full\.steps must list what the full suite runs, at least one step/)
     assert.match(read({ when: 'before-land', steps: [] }), /gate\.full\.steps must list/)
     assert.match(read({ when: 'before-land', steps: [{ command: 'true' }] }), /gate\.full\.steps\[0\]\.what must say what the step does/)
@@ -170,12 +170,150 @@ test('gate.full is refused, with the key it is about, where it cannot mean anyth
     assert.match(read({ when: 'before-land', steps: [{ what: 'x', command: 'x', args: '--all' }] }), /gate\.full\.steps\[0\]\.args must be a list of strings/)
     assert.match(read({ when: 'before-land', label: '', steps }), /gate\.full\.label must be words/)
     assert.match(read('nightly'), /gate\.full must be an object/)
-    assert.match(read({ when: 'weekly', steps }, 'verify'), /: verify\.full\.when is "weekly"/, 'named by the key the file uses')
+    assert.match(read({ when: 'monthly', steps }, 'verify'), /: verify\.full\.when is "monthly"/, 'named by the key the file uses')
 
     assert.equal(read({ when: 'nightly', at: '03:00', label: 'everything', steps }).gate.full.at, '03:00')
     assert.equal(read({ when: 'after-land', steps }, 'verify').gate.full.when, 'after-land')
     const without = read(null)
     assert.equal('full' in without.gate, false)
+})
+
+test('a weekly full suite needs its day and its time; again is a second time an hour or more from at, for nightly and weekly only', () => {
+    const dir = path.join(scratch, 'configs-weekly')
+    fs.mkdirSync(dir, { recursive: true })
+    const read = (full) => {
+        fs.writeFileSync(path.join(dir, 'lane.config.json'), JSON.stringify(configWith('configs-weekly', full)))
+        try { return loadConfig(dir) } catch (error) { return error.message }
+    }
+    const steps = [step('running everything', 'true')]
+    assert.match(read({ when: 'weekly', on: 'Sunday', steps }), /gate\.full\.at is missing: a weekly run needs the local time it starts/)
+    assert.match(read({ when: 'weekly', at: '03:00', steps }), /gate\.full\.on is missing: a weekly run needs the day it runs, one of "Sunday", "Monday", .* "Saturday"/)
+    for (const on of ['sunday', 'Sun', 0, 'Someday']) assert.match(read({ when: 'weekly', on, at: '03:00', steps }), /gate\.full\.on is .*: a weekly run needs the day it runs/, String(on))
+    assert.match(read({ when: 'nightly', on: 'Sunday', at: '03:00', steps }), /gate\.full\.on is for "weekly" only: a nightly run has no day of the week; take it out/)
+    for (const again of ['3pm', '24:00', 1500]) assert.match(read({ when: 'weekly', on: 'Sunday', at: '03:00', again, steps }), /gate\.full\.again is .*: it is the second time of day a weekly run may go/, String(again))
+    assert.match(read({ when: 'nightly', at: '03:00', again: '03:59', steps }), /gate\.full\.again is "03:59", within an hour of at \("03:00"\): .* an hour or more apart/)
+    assert.match(read({ when: 'nightly', at: '23:30', again: '00:15', steps }), /within an hour of at/, 'measured around midnight too')
+    assert.match(read({ when: 'after-land', again: '15:00', steps }), /gate\.full\.again is for "nightly" and "weekly" only: a full suite run after each land has no time of day/)
+
+    const weekly = read({ when: 'weekly', on: 'Sunday', at: '03:00', again: '15:00', steps }).gate.full
+    assert.deepEqual([weekly.when, weekly.on, weekly.at, weekly.again], ['weekly', 'Sunday', '03:00', '15:00'])
+    assert.equal(read({ when: 'nightly', at: '03:00', again: '04:00', steps }).gate.full.again, '04:00')
+})
+
+test('a scheduled run goes when the period\'s run has not counted, and only within an hour after at or again: never on a late waking', () => {
+    // Sunday 13 Dec 2026, local time: the times a run is asked at, as a machine's own clock reads them.
+    const local = (day, hour, minute = 0) => new Date(2026, 11, day, hour, minute).getTime()
+    assert.equal(new Date(local(13, 3)).getDay(), 0, '13 Dec 2026 is a Sunday')
+    const weekly = { when: 'weekly', on: 'Sunday', at: '03:00', again: '15:00' }
+    assert.equal(periodStartOf(weekly, local(13, 3, 20)), local(13, 3))
+    assert.equal(periodStartOf(weekly, local(13, 2)), local(6, 3), 'before Sunday\'s at, the week before is the period')
+    assert.equal(periodStartOf(weekly, local(16, 10)), local(13, 3))
+    assert.equal(periodStartOf({ when: 'nightly', at: '03:00' }, local(16, 2)), local(15, 3))
+
+    const config = { integrationBranch: 'main' }
+    const mainRepo = '/work/weekly'
+    const ran = (result, day, hour, minute = 0, extra = {}) => ({ kind: 'full', why: 'weekly', branch: 'main', worktree: mainRepo, result, startedAt: new Date(local(day, hour, minute)).toISOString(), ...extra })
+    const turn = (runs, now, full = weekly) => scheduledTurnOf({ full, runs, config, mainRepo, now })
+
+    assert.equal(turn([], local(13, 3, 20)).go, true)
+    assert.equal(turn([], local(13, 3, 20)).since, local(13, 3))
+    const late = turn([], local(13, 9, 40))
+    assert.equal(late.go, false)
+    assert.match(late.why, /^this week's run \(since Sunday at 03:00\) has not counted, but it is not within an hour after 03:00 or 15:00: launchd started this late, on waking/)
+    assert.equal(turn([], local(13, 15, 10)).go, true, 'the afternoon makes good a night it missed')
+    assert.equal(turn([], local(14, 3, 5)).go, true, 'and the next night, while the week has not counted')
+    assert.equal(turn([], local(14, 15, 59)).go, true)
+    assert.equal(turn([], local(14, 16, 1)).go, false)
+
+    // What counts: passed, failed, under way (on another machine, or a live process). Not void, not stopped.
+    const counted = turn([ran('passed', 13, 3, 1)], local(13, 15, 10))
+    assert.equal(counted.go, false)
+    assert.match(counted.why, /^this week's run \(since Sunday at 03:00\) counted already: passed, begun /)
+    assert.equal(turn([ran('failed', 13, 3, 1)], local(14, 3, 5)).go, false)
+    assert.equal(turn([ran('running', 13, 15, 1, { host: 'another-machine', pid: 1 })], local(13, 15, 20)).go, false)
+    assert.equal(turn([ran('void', 13, 3, 1)], local(13, 15, 10)).go, true, 'a night slept through is made good that afternoon')
+    assert.equal(turn([ran('running', 13, 3, 1, { host: os.hostname(), pid: 2 ** 22 + 7 })], local(13, 15, 10)).go, true, 'a run whose process went stopped, and does not count')
+    assert.equal(turn([ran('passed', 6, 3, 1)], local(13, 3, 10)).go, true, 'last week\'s run is last week\'s')
+    assert.equal(turn([ran('passed', 13, 3, 1, { branch: 'other' })], local(13, 15, 10)).go, true, 'only main\'s runs count')
+    assert.equal(turn([{ ...ran('passed', 13, 3, 1), kind: 'tier' }], local(13, 15, 10)).go, true, 'only full runs count')
+
+    // Nightly with an again: the day's run; and an hour that crosses midnight.
+    const nightly = { when: 'nightly', at: '23:30', again: '11:00' }
+    assert.equal(turn([], local(14, 0, 10), nightly).go, true, 'forty minutes after the night before\'s 23:30')
+    assert.equal(turn([ran('passed', 13, 23, 31)], local(14, 0, 10), nightly).go, false)
+    assert.equal(turn([ran('passed', 13, 23, 31)], local(14, 23, 40), nightly).go, true, 'a new day, a new run')
+    assert.match(turn([], local(14, 9), nightly).why, /^today's run \(since 23:30\) has not counted, but it is not within an hour after 23:30 or 11:00/)
+})
+
+test('a weekly schedule or one with again starts its job at each time every day, asking (--scheduled); a nightly with neither is as it was', () => {
+    const weekly = project('weekly-job', { when: 'weekly', on: 'Sunday', at: '03:00', again: '15:30', steps: [step('running everything', 'true')] })
+    const job = jobFor({ mainRepo: weekly, config: loadConfig(weekly), env, kit: KITS.main })
+    assert.deepEqual(job.times, [{ hour: 3, minute: 0 }, { hour: 15, minute: 30 }])
+    assert.deepEqual(job.args.slice(2, 5), ['--why', 'weekly', '--scheduled'])
+    const plist = plistFor(job)
+    assert.match(plist, /<key>StartCalendarInterval<\/key>\n {4}<array>\n {8}<dict>\n {12}<key>Hour<\/key>\n {12}<integer>3<\/integer>\n {12}<key>Minute<\/key>\n {12}<integer>0<\/integer>\n {8}<\/dict>\n {8}<dict>\n {12}<key>Hour<\/key>\n {12}<integer>15<\/integer>\n {12}<key>Minute<\/key>\n {12}<integer>30<\/integer>\n {8}<\/dict>\n {4}<\/array>\n/)
+    assert.doesNotMatch(plist, /Weekday/, 'every day: the run says whether the week\'s is due, so a missed week is tried the next')
+    const lines = cronLineFor(job).split('\n')
+    assert.equal(lines.length, 2)
+    assert.match(lines[0], /^0 3 \* \* \* cd .* '--why' 'weekly' '--scheduled' '--log' /)
+    assert.match(lines[1], /^30 15 \* \* \* cd /)
+    const said = kitLane(KITS.main, weekly, ['nightly', '--install'], { LANEKIT_PLATFORM: 'linux' })
+    assert.equal(said.code, 0, said.out)
+    assert.match(said.out, /Add these with crontab -e \(weekly on Sunday at 03:00, or at 15:30 when that run did not count, local time; it starts every day at 03:00 and 15:30, and the run says whether one is due\)/)
+    const shown = kitLane(KITS.main, weekly, ['nightly', '--install', '--dry-run'], { LANEKIT_PLATFORM: 'darwin' })
+    assert.equal(shown.code, 0, shown.out)
+    assert.match(shown.out, /It runs the full suite on main weekly on Sunday at 03:00, or at 15:30 when that run did not count, in a scratch copy/)
+    assert.match(shown.out, /launchd starts it every day at 03:00 and 15:30; the run goes only when the period's has not counted/)
+
+    const nightly = project('nightly-job', { when: 'nightly', at: '03:00', steps: [step('running everything', 'true')] })
+    const plain = jobFor({ mainRepo: nightly, config: loadConfig(nightly), env, kit: KITS.main })
+    assert.deepEqual(plain.args.slice(2, 4), ['--why', 'nightly'])
+    assert.equal(plain.args.includes('--scheduled'), false)
+    assert.match(plistFor(plain), /<key>StartCalendarInterval<\/key>\n {4}<dict>\n {8}<key>Hour<\/key>\n {8}<integer>3<\/integer>/)
+})
+
+test('a run the schedule starts: outside its hours it is let go, inside them it runs, and once the period has counted it is let go; typed, it runs', () => {
+    const hhmm = (ms) => { const at = new Date(ms); return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` }
+    const now = Date.now()
+    const steps = [step('running everything', 'echo ran')]
+    const repo = project('asked', { when: 'nightly', at: hhmm(now + 3 * 3600000), again: hhmm(now + 6 * 3600000), steps })
+    const outside = run('full.mjs', repo, ['--why', 'nightly', '--scheduled'])
+    assert.equal(outside.code, 0, outside.out)
+    assert.match(outside.out, /not run: today's run \(since \d\d:\d\d\) has not counted, but it is not within an hour after \d\d:\d\d or \d\d:\d\d: launchd started this late, on waking/)
+    assert.equal(runsOf(repo).length, 0)
+
+    fs.writeFileSync(path.join(repo, 'lane.config.json'), JSON.stringify(configWith('asked', { when: 'nightly', at: hhmm(now - 10 * 60000), again: hhmm(now + 6 * 3600000), steps }), null, 2))
+    git(repo, 'commit', '-qam', 'Its hour is now')
+    const inside = run('full.mjs', repo, ['--why', 'nightly', '--scheduled'])
+    assert.equal(inside.code, 0, inside.out)
+    assert.deepEqual(runsOf(repo).map((one) => one.result), ['passed'])
+
+    // Main moves on: by the day's rule its run counted already, though its newest commit has had none.
+    fs.writeFileSync(path.join(repo, 'later.txt'), 'later\n')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'Later')
+    const again = run('full.mjs', repo, ['--why', 'nightly', '--scheduled'])
+    assert.equal(again.code, 0, again.out)
+    assert.match(again.out, /not run: today's run \(since \d\d:\d\d\) counted already: passed, begun /)
+    assert.equal(runsOf(repo).length, 1)
+    const typed = lane(repo, 'nightly')
+    assert.equal(typed.code, 0, typed.out)
+    assert.equal(runsOf(repo).length, 2, 'lane nightly, typed, runs at once')
+})
+
+test('sleep: with again, a void run the schedule started is left to the next of its times, not made again at once', () => {
+    const hhmm = (ms) => { const at = new Date(ms); return `${String(at.getHours()).padStart(2, '0')}:${String(at.getMinutes()).padStart(2, '0')}` }
+    const now = Date.now()
+    const counter = counterFile('again-void')
+    const repo = project('again-void', { when: 'nightly', at: hhmm(now - 10 * 60000), again: hhmm(now + 6 * 3600000), steps: [sleepyStep(counter, 99)] })
+    const ran = run('full.mjs', repo, ['--why', 'nightly', '--scheduled'], asleep(counter))
+    assert.equal(ran.code, 3, ran.out)
+    assert.deepEqual(runsOf(repo).map((one) => one.result), ['void'], 'one attempt: the next is the schedule\'s')
+    assert.match(ran.out, /the machine slept through it: it is made again within an hour after \d\d:\d\d, or after \d\d:\d\d, whichever comes first with the machine awake/)
+    // The void run does not count, so the schedule's next start, inside an hour, runs it.
+    const next = run('full.mjs', repo, ['--why', 'nightly', '--scheduled'], asleep(counter))
+    assert.equal(next.code, 3, next.out)
+    assert.equal(runsOf(repo).length, 2)
 })
 
 test('a project without gate.full reads as it did: no full run, no word of one in its state, its queue or lane list', () => {
@@ -551,6 +689,20 @@ test('what lanes says of main\'s full suite: none yet, passed, running, failed w
     assert.equal(mainFullOf([], { config: { ...config, gate: { full: { when: 'before-land', steps: [] } } }, mainRepo: '/', headSha: head }), null)
     assert.equal(mainFullOf([], { config: { ...config, gate: {} }, mainRepo: '/', headSha: head }), null)
     assert.deepEqual(['just now', '1 minute ago', '2 hours ago', '2 days ago'], [now - 10e3, now - 60e3, now - 2 * 3600e3, now - 48 * 3600e3].map((at) => agoSaid(at, now)))
+})
+
+test('what lanes says of a weekly full suite: its day and times by name, and overdue only after a week and twelve hours', () => {
+    const now = Date.parse('2026-12-13T12:00:00Z')
+    const config = { slug: 'weekly-said', integrationBranch: 'main', gate: { full: { when: 'weekly', on: 'Sunday', at: '03:00', again: '15:00', label: 'every selftest', steps: [] } } }
+    const head = 'a'.repeat(40)
+    const passed = (startedAt) => ({ kind: 'full', why: 'weekly', branch: 'main', sha: head, worktree: '/work/w', durationSeconds: 3600, steps: [], failures: [], id: startedAt, result: 'passed', startedAt })
+    const say = (runs) => mainFullLines(mainFullOf(runs, { config, mainRepo: '/work/w', headSha: head, behindOf: () => 0, now, env: { LANEKIT_PLATFORM: 'linux' } }), 'main', now)
+    assert.deepEqual(say([passed('2026-12-06T11:00:00Z')]),
+        ['Full suite (every selftest, weekly on Sunday at 03:00, or at 15:00 when that run did not count): passed on main at aaaaaaa, 7 days ago, in 3,600s.'])
+    const overdue = say([passed('2026-12-05T11:00:00Z')])
+    assert.equal(overdue.length, 2, overdue.join('\n'))
+    assert.match(overdue[1], /^FULL SUITE OVERDUE: it runs weekly on Sunday at 03:00, or at 15:00 when that run did not count, and the newest run began 8 days ago/)
+    assert.deepEqual(say([]), ['Full suite (every selftest, weekly on Sunday at 03:00, or at 15:00 when that run did not count): no run on main yet; `lane nightly` runs one now.'])
 })
 
 test('a slow-down is reckoned for the full suite against its own runs, and said as the full suite\'s', () => {
