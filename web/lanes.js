@@ -916,6 +916,7 @@ const landBlockOf = (repo, lane) => {
                     ? `${fullSuiteName(repo)} failed on this commit: fix it, commit, and verify it again`
                     : `${fullSuiteName(repo)} has not passed on this commit: a land needs it, and Verify runs it after the tier`
             }
+            if (queue.onNewest === false && queue.green) return `Verify it again: ${base} has moved since it was verified, and a land here needs a verification on ${base}'s newest commit`
             return 'Verify it first: a land needs its newest commit verified'
         case 'hold the gate': return `Wait for ${(queue.collisions ?? []).map((collision) => collision.lane).join(' and ') || 'another lane'} to land first: they change the same files`
         case 'rebase first': return `Rebase it first: it no longer merges cleanly with ${base}`
