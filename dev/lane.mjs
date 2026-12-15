@@ -516,6 +516,9 @@ const queue = (config, only) => {
         const colour = VERDICT_COLOUR[entry.verdict] ?? ''
         const tier = entry.tier ? `${entry.tier}` : '—'
         console.log(`  ${entry.name.padEnd(width)}  ${tier.padEnd(4)}  ${colour}${entry.verdict}${OFF}  ${DIM}${entry.why ?? ''}${OFF}`)
+        if (entry.green && entry.onNewest === false) {
+            console.log(`  ${' '.repeat(width)}        ${DIM}green on ${String(entry.snapshot ?? '').slice(0, 10)}, from before ${plan.base}'s newest commit: verify it again${OFF}`)
+        }
         for (const collision of entry.collisions ?? []) {
             console.log(`  ${' '.repeat(width)}        ${DIM}collides with ${collision.lane}: ${collision.paths.slice(0, 3).join(', ')}${OFF}`)
         }
