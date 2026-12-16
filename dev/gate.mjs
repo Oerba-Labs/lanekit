@@ -134,8 +134,14 @@ if (turns && !inTurn) {
     const mainRepo = mainRepoFrom(REPO)
     const folder = path.basename(REPO)
     const lane = REPO !== mainRepo && folder.startsWith(prefixFor(mainRepo)) ? folder.slice(prefixFor(mainRepo).length) : folder
-    const { ticket, again } = ask({ repo: mainRepo, slug: config.slug, lane, worktree: REPO, args: argv.filter((arg) => arg !== '--queue') })
-    startRunner()
+    let asked
+    try {
+        asked = ask({ repo: mainRepo, slug: config.slug, lane, worktree: REPO, args: argv.filter((arg) => arg !== '--queue') })
+        startRunner()
+    } catch (error) {
+        fail('turns', `could not ask for a turn: ${error.message}`)
+    }
+    const { ticket, again } = asked
     log(again
         ? 'asked again: its ticket keeps its place in this machine\'s line for verifying (gate.turns)'
         : 'asked for a turn: this project verifies one lane at a time on this machine (gate.turns)')

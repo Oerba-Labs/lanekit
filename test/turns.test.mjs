@@ -22,7 +22,7 @@ import { after, before, test } from 'node:test'
 
 import { loadConfig } from '../lib/config.mjs'
 import { listRuns } from '../lib/runs.mjs'
-import { ask, endedOf, pickNext, runnerOf, turnOf, turnsOf } from '../lib/turns.mjs'
+import { alive, ask, endedOf, pickNext, runnerOf, ticketsOf, turnOf, turnsOf, turnsShown } from '../lib/turns.mjs'
 
 const KIT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
 let scratch
@@ -60,7 +60,7 @@ const runnerGone = () => until(() => !runnerOf(env)?.alive, 'the runner to finis
  * A repository with lanes and gate turns as given (left out where undefined), whose one step writes when it starts and
  * ends, by the lane's folder, into `order` beside it, a second apart: two verifyings side by side would interleave.
  */
-const project = (slug, turns) => {
+const project = (slug, turns, steps = null) => {
     const repo = path.join(scratch, 'work', slug)
     fs.mkdirSync(repo, { recursive: true })
     const order = path.join(scratch, `${slug}.order`)
@@ -69,7 +69,7 @@ const project = (slug, turns) => {
         name: slug, slug, integrationBranch: 'main', roots: {},
         gate: {
             sides: {}, seam: [], generated: [],
-            tiers: { 1: { label: 'the quick tests', steps: [{ what: 'running the quick tests', command: 'sh', args: ['-c', step] }] } },
+            tiers: { 1: { label: 'the quick tests', steps: steps ?? [{ what: 'running the quick tests', command: 'sh', args: ['-c', step] }] } },
             greenOnNewest: true,
             ...(turns === undefined ? {} : { turns })
         },
@@ -321,6 +321,104 @@ test('a project without gate.turns verifies at once and leaves no turns folder',
     assert.equal(ran.code, 0, ran.out)
     assert.doesNotMatch(ran.out, /a turn|its turn|in line/)
     assert.equal(fs.existsSync(elsewhere), false)
+})
+
+test('the turns folder is the person\'s alone, and one other accounts may write in is refused', async () => {
+    const { repo } = project('turns-mode', { landWithin: 0 })
+    const dir = laneWith(repo, 'kept')
+    assert.equal((await verify(dir, '--queue')).code, 0)
+    const last = await until(() => ended(repo, 'turns-mode', 'kept'), 'its turn to end')
+    await runnerGone()
+    assert.equal(fs.statSync(turnsFolder).mode & 0o777, 0o700)
+    assert.equal(fs.statSync(last.log).mode & 0o777, 0o600, 'a turn\'s log')
+    for (const name of fs.readdirSync(path.join(turnsFolder, 'ended'))) assert.equal(fs.statSync(path.join(turnsFolder, 'ended', name)).mode & 0o777, 0o600, name)
+
+    const open = path.join(scratch, 'turns-open')
+    fs.mkdirSync(open)
+    fs.chmodSync(open, 0o777)
+    assert.throws(() => ask({ repo, slug: 'turns-mode', lane: 'kept', worktree: dir, args: [], env: { ...env, LANEKIT_TURNS: open } }), /may be written by other accounts/)
+    const refused = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [path.join(KIT, 'dev', 'gate.mjs'), '--queue'], { cwd: dir, env: { ...env, LANEKIT_TURNS: open }, stdio: ['ignore', 'pipe', 'pipe'] })
+        let out = ''
+        child.stdout.on('data', (chunk) => { out += chunk })
+        child.stderr.on('data', (chunk) => { out += chunk })
+        child.on('close', (code) => resolve({ code, out: plain(out) }))
+    })
+    assert.notEqual(refused.code, 0)
+    assert.match(refused.out, /could not ask for a turn: .*may be written by other accounts/)
+    assert.deepEqual(fs.readdirSync(open), [], 'nothing written there')
+})
+
+test('a ticket or an ending is believed only in the shape lanekit writes it', () => {
+    const folder = path.join(scratch, 'turns-planted')
+    const planted = { ...env, LANEKIT_TURNS: folder }
+    const repo = path.join(scratch, 'work', 'planted')
+    fs.mkdirSync(path.join(folder, 'tickets'), { recursive: true, mode: 0o700 })
+    fs.mkdirSync(path.join(folder, 'ended'), { recursive: true, mode: 0o700 })
+    const good = { id: '2026-12-15T10-00-00-000Z-1-ab12-one', repo, slug: 'planted', lane: 'one', worktree: `${repo}-one`, args: [], queuedAt: 1 }
+    const bad = [
+        { ...good, id: '../../escape', lane: 'two' },
+        { ...good, id: 'x-three', lane: 'three', worktree: '/somewhere/else' },
+        { ...good, id: 'x-four', lane: 'four', worktree: `${repo}-four`, args: ['--exec', 'rm'] },
+        { ...good, id: 'x-five', lane: 'five', worktree: `${repo}-five`, args: '--fast' },
+        { ...good, id: 'x-six', lane: '../six', worktree: `${repo}-../six` }
+    ]
+    for (const ticket of [good, ...bad]) fs.writeFileSync(path.join(folder, 'tickets', `${ticket.id.replace(/\//g, '_')}.json`), JSON.stringify(ticket))
+    fs.writeFileSync(path.join(folder, 'tickets', 'x-seven.json'), JSON.stringify({ ...good, lane: 'seven', worktree: `${repo}-seven` }))
+    assert.deepEqual(ticketsOf(planted).map((one) => one.lane), ['one'], 'only the ticket ask would write, in the file of its own id')
+
+    // An ending's log is given back only where it is one of the folder's own logs, and a planted ticket's ending not at all.
+    fs.writeFileSync(path.join(folder, 'ended', 'a.json'), JSON.stringify({ ticket: good, code: 0, endedAt: Date.now(), log: '/etc/passwd' }))
+    fs.writeFileSync(path.join(folder, 'ended', 'b.json'), JSON.stringify({ ticket: bad[0], code: 0, endedAt: Date.now(), log: path.join(folder, 'logs', 'b.log') }))
+    const endings = turnsShown(repo, planted).ended
+    assert.deepEqual(Object.keys(endings), ['one'])
+    assert.equal(endings.one.log, null)
+})
+
+test('asked again, a lane keeps its place and the newer arguments, unless they would narrow it', () => {
+    const folder = path.join(scratch, 'turns-again')
+    const again = { ...env, LANEKIT_TURNS: folder }
+    const repo = path.join(scratch, 'work', 'again')
+    const asked = (args) => ask({ repo, slug: 'again', lane: 'one', worktree: `${repo}-one`, args, env: again })
+    asked([])
+    assert.deepEqual(asked(['--fast']).ticket.args, [], '--fast does not narrow a whole verifying asked for before')
+    assert.deepEqual(asked(['--tier', '2']).ticket.args, ['--tier', '2'], 'a tier asked for is taken')
+    assert.deepEqual(asked(['--tier', '1']).ticket.args, ['--tier', '2'], 'a lower tier is not')
+    assert.equal(ticketsOf(again).length, 1, 'one ticket, kept in its place')
+    assert.throws(() => ask({ repo, slug: 'again', lane: 'two', worktree: '/elsewhere', args: [], env: again }), /cannot be queued/)
+    assert.throws(() => ask({ repo, slug: 'again', lane: 'two', worktree: `${repo}-two`, args: ['--exec'], env: again }), /cannot be queued/)
+})
+
+test('a runner file naming a process that is not a runner holds nothing: its tickets are said to be stranded', () => {
+    const folder = path.join(scratch, 'turns-reused')
+    const reused = { ...env, LANEKIT_TURNS: folder }
+    const repo = path.join(scratch, 'work', 'reused')
+    ask({ repo, slug: 'reused', lane: 'one', worktree: `${repo}-one`, args: [], env: reused })
+    // This test's own process: alive, and not a runner, as a number reused after a restart would be.
+    fs.writeFileSync(path.join(folder, 'runner.json'), JSON.stringify({ pid: process.pid, since: Date.now() }), { mode: 0o600 })
+    assert.equal(alive(process.pid), true)
+    assert.equal(runnerOf(reused).alive, false)
+    assert.equal(turnsShown(repo, reused).stranded, true)
+})
+
+test('a runner stopped while verifying stops the verifying, its tests too, and writes down that it did', async () => {
+    const pidFile = path.join(scratch, 'turns-stopped.pid')
+    const { repo } = project('turns-stopped', { landWithin: 0 }, [
+        { what: 'running a test that hangs', command: 'sh', args: ['-c', `echo $$ > '${pidFile}'; exec sleep 60`] }
+    ])
+    const dir = laneWith(repo, 'hangs')
+    assert.equal((await verify(dir, '--queue')).code, 0)
+    await until(() => fs.existsSync(pidFile) && fs.readFileSync(pidFile, 'utf8').trim(), 'the hanging test to start')
+    const testPid = Number(fs.readFileSync(pidFile, 'utf8').trim())
+    const runner = runnerOf(env)
+    assert.equal(runner?.alive, true)
+    process.kill(runner.pid, 'SIGTERM')
+    const last = await until(() => ended(repo, 'turns-stopped', 'hangs'), 'its ending to be written')
+    assert.equal(last.code, null)
+    assert.match(last.said, /stopped: its runner was stopped \(SIGTERM\)/)
+    await until(() => !alive(testPid), 'the hanging test to be stopped with it', 10000)
+    await runnerGone()
+    assert.equal(turnOf(env), null)
 })
 
 test('gate.turns is refused unless true, false, or { landWithin } in whole minutes up to 240', () => {

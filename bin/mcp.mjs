@@ -125,9 +125,11 @@ const verified = async (held, lane) => {
         if (ended?.ticket?.id === id) {
             let output = ''
             try { output = stripAnsi(fs.readFileSync(ended.log, 'utf8')) } catch { /* its log is gone */ }
-            let tests = null
-            try { tests = testsShown(listRuns(repo.path).find((run) => run.id === ended.run)?.tests) } catch { /* no runs */ }
-            return said({ code: ended.code ?? -1, command: `verify ${lane}, in its turn on this machine (gate.turns)`, output, tests }, words)
+            let run = null
+            try { run = listRuns(repo.path).find((one) => one.id === ended.run) ?? null } catch { /* no runs */ }
+            // A turn asked for narrowed (--fast, a lower tier) by a session before this ask passes without certifying anything.
+            const passedAs = run?.narrowed ? `${lane} passed only a narrowed verifying (${ended.ticket.args.join(' ')}), which certifies nothing for a land: verify it again` : words
+            return said({ code: ended.code ?? -1, command: `verify ${lane}, in its turn on this machine (gate.turns)`, output, tests: testsShown(run?.tests) }, passedAs)
         }
         await new Promise((resolve) => setTimeout(resolve, 2000))
     }

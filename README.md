@@ -812,8 +812,18 @@ starting, and lanekit takes the turns itself:
 `lane turns` shows whose turn it is and who waits, in the order asked, and the last turns of this repository's lanes
 that did not pass; where tickets wait with nothing to take them (the machine restarted), it starts the runner.
 `lanes` says each lane's place, and, from the reports agents make of themselves, which lanes no session is working
-in. The runner's own log is `runner.log` in that folder, and each turn's output is kept in `logs/` beside it. The
-runner verifies with the environment of whoever started it, as that person's terminal would.
+in. The runner's own log is `runner.log` in that folder, and each turn's output is kept in `logs/` beside it; `lane
+turns` names the runner's process, and stopping it stops the verifying under way, its tests with it, written down as
+stopped. A lane asked for again while its ticket waits keeps its place and the newer arguments, unless they would
+narrow it (`--fast`, a lower `--tier`).
+
+The folder is the person's alone (made `0700`, its files `0600`), and lanekit refuses one another account owns or may
+write in, since a ticket says what the runner runs; it believes a ticket only in the shape it writes them, a lane of
+its own checkout and the flags `verify` takes. `<machine>` is the Mac's hardware UUID or Linux's machine-id, not the
+hostname, which moves with the network. The verifying itself rebases the lane onto the integration branch, at its
+turn, which may be a while after the ask. **The runner verifies every lane in the environment of the process that
+started it**, and inside that process's sandbox if it ran in one, for as long as it lives: right for one person's
+machine with one shell setup, not for sessions that run sandboxed, which should leave `gate.turns` off.
 
 ## The config
 

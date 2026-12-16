@@ -547,7 +547,7 @@ const turnsCommand = (config, verb, name) => {
         const said = letGo({ repo: mainRepo, lane: name })
         if (said.dropped) log(`${name}'s ticket is out of the line: it will not be verified unless it is asked for again`)
         if (said.letGo) log(`${name}'s hold on the turn for its landing is let go: the next lane is verified now`)
-        if (said.running) log(`${name} is being verified now; that is not stopped here, and ends by itself`)
+        if (said.running) log(`${name} is being verified now; that is not stopped here, and ends by itself (one that hangs is stopped by stopping the runner: lane turns names it)`)
         if (!said.dropped && !said.letGo && !said.running) log(`${name} has no ticket and no turn: nothing to drop`)
         return 0
     }
@@ -558,7 +558,9 @@ const turnsCommand = (config, verb, name) => {
         log(`tickets were waiting with nothing to take them: started the runner (process ${started.pid})`)
     }
     console.log('')
-    for (const line of turnsLines(turnsShown(mainRepo))) console.log(`  ${line}`)
+    const now = turnsShown(mainRepo)
+    for (const line of turnsLines(now)) console.log(`  ${line}`)
+    if (now.runner) console.log(`  ${DIM}the runner is process ${now.runner.pid}: kill ${now.runner.pid} stops it, and the verifying under way with its tests, written down as stopped${OFF}`)
     const failed = Object.values(shown.ended).filter((ended) => ended.code !== 0)
         .sort((a, b) => b.endedAt - a.endedAt).slice(0, 5)
     if (failed.length) {
