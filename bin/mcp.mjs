@@ -25,9 +25,11 @@ import readline from 'node:readline'
 
 import { PACKAGE_ROOT } from '../lib/config.mjs'
 import { laneFullSaid, mainFullLines } from '../lib/full.mjs'
-import { testsLines } from '../lib/results.mjs'
+import { testsLines, testsShown } from '../lib/results.mjs'
+import { listRuns } from '../lib/runs.mjs'
 import { createService } from '../lib/service.mjs'
 import { findRepos } from '../lib/state.mjs'
+import { endedOf, placeOf, turnsLines, turnsShown } from '../lib/turns.mjs'
 
 const PROTOCOLS = ['2025-11-25', '2025-06-18', '2025-03-26', '2024-11-05']
 // lanekit's own commit, as the server's version: which lanekit answers is what a person asks first.
@@ -100,12 +102,74 @@ const testsOf = (result) => {
     return lines.length ? `${lines.map((line, i) => (i === 0 && line.startsWith('tests: ') ? `Tests: ${line.slice(7)}` : line)).join('\n')}\n` : ''
 }
 
+// eslint-disable-next-line no-control-regex
+const stripAnsi = (text) => text.replace(/\x1b\[[0-9;]*[A-Za-z]/g, '')
+const TURN_WAIT_MINUTES = Number(process.env.LANEKIT_MCP_TURN_MINUTES) || 60
+
+/**
+ * Verify a lane. Where the project verifies one lane at a time on a machine (gate.turns, lib/turns.mjs), the press only
+ * asks for its turn and returns, so this repository's other commands are not held while it waits; the turn is then
+ * followed here, for as long as a verifying was always waited for, and its end said as a press's is. Past that, the turn
+ * goes on without this call: lanes says how it ended.
+ */
+const verified = async (held, lane) => {
+    const words = `${lane} is verified`
+    const repo = await stateOf(held)
+    if (!repo?.turns) return said(await pressed(held, { repo: path.basename(held.root), verb: 'gate', lane }, { minutes: 60 }), words)
+    const asked = await pressed(held, { repo: path.basename(held.root), verb: 'gate', lane, queue: true }, { minutes: 2 })
+    if (asked.refused || asked.code !== 0) return said(asked, words)
+    const id = /\[turn\] ticket (\S+)/.exec(asked.output ?? '')?.[1]
+    const until = Date.now() + TURN_WAIT_MINUTES * 60 * 1000
+    while (id && Date.now() < until) {
+        const ended = endedOf({ repo: repo.path, slug: repo.slug, lane })
+        if (ended?.ticket?.id === id) {
+            let output = ''
+            try { output = stripAnsi(fs.readFileSync(ended.log, 'utf8')) } catch { /* its log is gone */ }
+            let run = null
+            try { run = listRuns(repo.path).find((one) => one.id === ended.run) ?? null } catch { /* no runs */ }
+            // A turn asked for narrowed (--fast, a lower tier) by a session before this ask passes without certifying anything.
+            const passedAs = run?.narrowed ? `${lane} passed only a narrowed verifying (${ended.ticket.args.join(' ')}), which certifies nothing for a land: verify it again` : words
+            return said({ code: ended.code ?? -1, command: `verify ${lane}, in its turn on this machine (gate.turns)`, output, tests: testsShown(run?.tests) }, passedAs)
+        }
+        await new Promise((resolve) => setTimeout(resolve, 2000))
+    }
+    const place = placeOf(turnsShown(repo.path), lane)
+    return done(`${lane} is in this machine's line for verifying (gate.turns)${place ? `: ${place.said}` : ''}. ` +
+        'It is verified when its turn comes, whether or not anything waits for it here; lanes says how it ended.')
+}
+
 // ---------------------------------------------------------------------------
 // what a repository's lanes are, in words an agent reads
 // ---------------------------------------------------------------------------
 
 const VERDICTS = { 'land now': 'ready to land', 'gate now': 'needs verifying', 'commit first': 'commit first', 'hold the gate': 'waits for another lane to land', 'rebase first': 'conflicts with main: rebase it', parked: 'part-way' }
-const laneWords = (repo, lane) => {
+/** "4 minutes", "7 hours", "3 days": how long ago, as a person says it. */
+const agoSaid = (ms) => {
+    const minutes = Math.max(0, Math.round((Date.now() - ms) / 60000))
+    const [n, unit] = minutes < 90 ? [minutes, 'minute'] : minutes < 48 * 60 ? [Math.round(minutes / 60), 'hour'] : [Math.round(minutes / 1440), 'day']
+    return `${n} ${unit}${n === 1 ? '' : 's'}`
+}
+/**
+ * Whether a session is working in a lane, by the reports agents write of themselves (lib/agents.mjs): said only where some
+ * agent reports on this machine at all, since none at all means the reports are not set up here, which says nothing of a
+ * lane. A lane no session works in is in nobody's hands: it moves only when somebody takes it up again.
+ */
+const sessionSaid = (lane, agents, repo) => {
+    if (!agents?.length || lane.kind !== 'working' || lane.review) return null
+    if (agents.some((agent) => agent.repo === repo.id && agent.lane === lane.name)) return null
+    return `no session is working in it${lane.lastActive ? ` (anything last happened in it ${agoSaid(lane.lastActive)} ago)` : ''}`
+}
+/** Its place in the machine's turns, where the project takes them, and a last turn that ended before anything ran. */
+const turnSaid = (repo, lane) => {
+    if (!repo.turns) return []
+    const said = []
+    const place = placeOf(repo.turns, lane.name)
+    if (place) said.push(place.said)
+    const ended = repo.turns.ended?.[lane.name]
+    if (!place && ended && ended.code !== 0 && !ended.run && ended.sha && ended.sha === lane.head?.sha) said.push(`its last turn stopped before verifying anything: ${ended.said ?? `exit ${ended.code}`}`)
+    return said
+}
+const laneWords = (repo, lane, agents = []) => {
     const base = repo.integrationBranch
     const out = []
     if (lane.kind === 'missing') return `${lane.name}: its folder is gone`
@@ -124,13 +188,16 @@ const laneWords = (repo, lane) => {
     if ('full' in lane && lane.kind === 'working' && !lane.review) facts.push(laneFullSaid(lane.full, repo.fullSuite?.label ?? 'the full suite'))
     if (lane.pull) facts.push(`#${lane.pull.number} ${lane.pull.draft && lane.pull.state === 'OPEN' ? 'draft' : String(lane.pull.state).toLowerCase()}${lane.pull.review ? `, ${lane.pull.review.toLowerCase().replaceAll('_', ' ')}` : ''}${lane.pull.checks && lane.pull.checks !== 'none' ? `, checks ${lane.pull.checks}` : ''}`)
     if (lane.sinceMerge) facts.push(`${lane.sinceMerge} commit${lane.sinceMerge === 1 ? '' : 's'} made since it was merged`)
+    facts.push(...turnSaid(repo, lane))
+    const session = sessionSaid(lane, agents, repo)
+    if (session) facts.push(session)
     if (facts.length) out.push(`  ${facts.join('; ')}`)
     if (lane.dirty) out.push(`  uncommitted: ${(lane.changes ?? []).slice(0, 12).map((change) => `${change.status === '?' ? 'new' : change.status} ${change.path}`).join(', ')}${lane.dirty > 12 ? `, and ${lane.dirty - 12} more` : ''}`)
     if (lane.conflicts?.length) out.push(`  conflicts in: ${lane.conflicts.join(', ')}`)
     for (const collision of lane.queue?.collisions ?? []) out.push(`  collides with ${collision.lane} in ${collision.paths.slice(0, 5).join(', ')}`)
     return out.join('\n')
 }
-const repoWords = (repo) => {
+const repoWords = (repo, agents = []) => {
     if (repo.error) return `${repo.id}: ${repo.error}`
     const main = repo.main
     const up = main.upstream
@@ -144,9 +211,11 @@ const repoWords = (repo) => {
         main.onIntegration === false ? `The main checkout is on ${main.branch}, not ${repo.integrationBranch}.` : null,
         // Main's full suite, where it runs on main (nightly, after-land): a failure first and loud, before any lane.
         ...mainFullLines(repo.fullSuite?.main, repo.integrationBranch),
+        // Where the project verifies one lane at a time on a machine (gate.turns): whose turn it is, and who waits.
+        repo.turns ? `Verifying on this machine, one lane at a time (gate.turns): ${turnsLines(repo.turns).join('; ')}.` : null,
         '',
         live.length ? 'Lanes:' : 'No lanes yet: new_lane makes one.',
-        ...live.map((lane) => laneWords(repo, lane)),
+        ...live.map((lane) => laneWords(repo, lane, agents)),
         set.length ? `\nSet aside or finished: ${set.map((lane) => `${lane.name} (${lane.aside ? 'set aside' : lane.kind})`).join(', ')}` : null,
         order.length ? `\nLanding order: ${order.map((lane) => `${lane.name} ${VERDICTS[lane.queue.verdict] ?? lane.queue.verdict}`).join('; ')}` : null
     ].filter((line) => line !== null).join('\n')
@@ -165,7 +234,10 @@ const TOOLS = [
         name: 'lanes',
         description: 'Every lane of the repository and what each needs: its state (ready to land, needs verifying, reviewing a pull request…), its commits, uncommitted files, gate, pull request, collisions, and the landing order; and the main checkout, with how main\'s last full suite run went where the project has one. Read this first, and again after anything changes.',
         inputSchema: schema({}), annotations: { title: 'Lanes', readOnlyHint: true, openWorldHint: false },
-        run: async (held) => done(repoWords(await stateOf(held)))
+        run: async (held) => {
+            const repo = await stateOf(held)
+            return done(repoWords(repo, held.service.agents()))
+        }
     },
     {
         name: 'new_lane',
@@ -193,14 +265,14 @@ const TOOLS = [
         name: 'verify',
         description: 'Verify a lane: rebase it onto main as it is now, run the tests its changes earn, and record the result against its commit. It never merges. Commit first: a verification names a commit. It may take minutes.',
         inputSchema: schema({ lane: LANE }, ['lane']), annotations: { title: 'Verify', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        run: async (held, args) => said(await pressed(held, { repo: path.basename(held.root), verb: 'gate', lane: args.lane }, { minutes: 60 }), `${args.lane} is verified`)
+        run: async (held, args) => verified(held, args.lane)
     },
     // Its old name, kept for what still names it (a permission allowed, an agent's habit): the same tool.
     {
         name: 'gate',
         description: 'The old name of verify, and the same: verify a lane. Use verify.',
         inputSchema: schema({ lane: LANE }, ['lane']), annotations: { title: 'Verify', readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-        run: async (held, args) => said(await pressed(held, { repo: path.basename(held.root), verb: 'gate', lane: args.lane }, { minutes: 60 }), `${args.lane} is verified`)
+        run: async (held, args) => verified(held, args.lane)
     },
     {
         name: 'commit',
