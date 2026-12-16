@@ -36,6 +36,14 @@
  * says `before-land` has its full steps run here too, after a tier that
  * passed, and recorded as a run of their own (lib/full.mjs); VERIFIED then
  * means both passed. Every other project's verifying is as it was.
+ *
+ * IN TURN, WHERE THE PROJECT TAKES TURNS. A project whose `gate.turns` is set
+ * verifies one lane at a time on a machine (lib/turns.mjs). Here that means a
+ * ticket asked for, after the tree is found clean, and then this process only
+ * follows it: says its place while it waits, shows the verifying as the turn's
+ * runner runs it, and exits as that did. Leaving it takes nothing out of the
+ * queue, and `--queue` asks for the ticket and returns at once. The runner runs
+ * this same file with LANEKIT_TURN set, which is the turn, so it runs at once.
  */
 
 import { execFileSync, spawnSync } from 'node:child_process'
@@ -43,9 +51,11 @@ import path from 'node:path'
 
 import { configFor } from '../lib/config.mjs'
 import { fullGreenFor, fullLabelOf, fullOf, fullRecordOf } from '../lib/full.mjs'
+import { mainRepoFrom, prefixFor } from '../lib/lanes.mjs'
 import { listRuns, mintRunId, recordRun, slowdownLines, slowdownOf } from '../lib/runs.mjs'
 import { expanderFor, runSteps } from '../lib/steps.mjs'
 import { tierFor } from '../lib/tiers.mjs'
+import { ask, follow, startRunner, turnsOf } from '../lib/turns.mjs'
 
 const DIM = '\x1b[2m'
 const RED = '\x1b[31m'
@@ -59,6 +69,10 @@ const elapsed = () => `${Math.round((Date.now() - started) / 1000)}s`
 const log = (message) => console.log(`${DIM}[verify ${elapsed().padStart(4)}]${OFF} ${message}`)
 
 const argv = process.argv.slice(2)
+// Whether this is the turn's own run (lib/turns.mjs): read once, and kept from the steps, whose own gates of scratch
+// repositories (lanekit's tests) are not this turn.
+const inTurn = Boolean(process.env.LANEKIT_TURN)
+delete process.env.LANEKIT_TURN
 const options = {
     fast: argv.includes('--fast'),
     tier: argv.includes('--tier') ? Number(argv[argv.indexOf('--tier') + 1]) : null,
@@ -109,6 +123,29 @@ if (dirty.length) {
     fail('dirty tree', 'the working tree has uncommitted changes.',
         dirty.map((line) => `  ${line}`).join('\n') +
         '\n\n  A gate result names a sha, and these are not in one. Commit or stash first.')
+}
+
+// ---------------------------------------------------------------------------
+// 1½. a turn, where the project verifies one lane at a time on a machine
+// ---------------------------------------------------------------------------
+
+const turns = turnsOf(config)
+if (turns && !inTurn) {
+    const mainRepo = mainRepoFrom(REPO)
+    const folder = path.basename(REPO)
+    const lane = REPO !== mainRepo && folder.startsWith(prefixFor(mainRepo)) ? folder.slice(prefixFor(mainRepo).length) : folder
+    const { ticket, again } = ask({ repo: mainRepo, slug: config.slug, lane, worktree: REPO, args: argv.filter((arg) => arg !== '--queue') })
+    startRunner()
+    log(again
+        ? 'asked again: its ticket keeps its place in this machine\'s line for verifying (gate.turns)'
+        : 'asked for a turn: this project verifies one lane at a time on this machine (gate.turns)')
+    if (argv.includes('--queue')) {
+        console.log(`[turn] ticket ${ticket.id}`)
+        console.log(`\n  It is verified when its turn comes, whether or not anything here waits for it: lanes, and lane turns,\n  say where it is and how it ended.\n`)
+        process.exit(0)
+    }
+    log(`${DIM}leaving this takes nothing out of the line: lane turns drop ${lane} does${OFF}`)
+    process.exit(await follow({ ticket, say: log }))
 }
 
 const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'])

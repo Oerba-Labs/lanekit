@@ -29,6 +29,7 @@ import { listRuns } from '../lib/runs.mjs'
 import { ghApiNow, pushRuleFrom, pushTargetOf } from '../lib/github.mjs'
 import { planQueue, landBlockers } from '../lib/queue.mjs'
 import { changesOf } from '../lib/state.mjs'
+import { letGo, startRunner, turnsLines, turnsOf, turnsShown } from '../lib/turns.mjs'
 import {
     lanes, laneDirFor, mainRepoFrom, prefixFor,
     nextFreePort, portOf, listenersOn, writeEnv, readEnv, isUnder
@@ -522,6 +523,47 @@ const queue = (config, only) => {
         for (const collision of entry.collisions ?? []) {
             console.log(`  ${' '.repeat(width)}        ${DIM}collides with ${collision.lane}: ${collision.paths.slice(0, 3).join(', ')}${OFF}`)
         }
+    }
+    console.log('')
+    // Where the project verifies one lane at a time on a machine: whose turn it is, and who waits.
+    if (turnsOf(config)) {
+        console.log(`  verifying on this machine, one lane at a time (gate.turns):`)
+        for (const line of turnsLines(turnsShown(mainRepo))) console.log(`    ${line}`)
+        console.log('')
+    }
+    return 0
+}
+
+/**
+ * This machine's gate turns (lib/turns.mjs): `lane turns` shows whose turn it is and who waits, and starts the runner
+ * where tickets wait with nothing to take them (a reboot stopped it); `lane turns drop <name>` takes a lane's ticket out
+ * of the line, or ends the hold a green has on the turn for its landing. A verifying under way is never stopped here.
+ */
+const turnsCommand = (config, verb, name) => {
+    const mainRepo = mainRepoFrom(process.cwd())
+    if (!turnsOf(config)) fail(`${config.file} has no gate.turns: this project verifies each lane when it is asked, and keeps no line.`)
+    if (verb === 'drop') {
+        if (!name) fail('lane turns drop needs the lane\'s name.')
+        const said = letGo({ repo: mainRepo, lane: name })
+        if (said.dropped) log(`${name}'s ticket is out of the line: it will not be verified unless it is asked for again`)
+        if (said.letGo) log(`${name}'s hold on the turn for its landing is let go: the next lane is verified now`)
+        if (said.running) log(`${name} is being verified now; that is not stopped here, and ends by itself`)
+        if (!said.dropped && !said.letGo && !said.running) log(`${name} has no ticket and no turn: nothing to drop`)
+        return 0
+    }
+    if (verb) fail(`lane turns takes "drop <name>", or nothing: "${verb}" is not one of them.`)
+    const shown = turnsShown(mainRepo)
+    if (shown.stranded) {
+        const started = startRunner()
+        log(`tickets were waiting with nothing to take them: started the runner (process ${started.pid})`)
+    }
+    console.log('')
+    for (const line of turnsLines(turnsShown(mainRepo))) console.log(`  ${line}`)
+    const failed = Object.values(shown.ended).filter((ended) => ended.code !== 0)
+        .sort((a, b) => b.endedAt - a.endedAt).slice(0, 5)
+    if (failed.length) {
+        console.log(`\n  ${DIM}the last turns of this repository's lanes that did not pass:${OFF}`)
+        for (const ended of failed) console.log(`    ${ended.ticket.lane}: ${ended.said ?? `exit ${ended.code}`}  ${DIM}${ended.log ?? ''}${OFF}`)
     }
     console.log('')
     return 0
@@ -1489,7 +1531,7 @@ const pull = (config, name) => {
 
 // ---------------------------------------------------------------------------
 
-const COMMANDS = { new: create, list, sweep, queue, land, nightly, rebase, push, pr, merge, pull, commit: commitIn, uncommit, discard, resolve, aside, resume, drop, review: reviewLane }
+const COMMANDS = { new: create, list, sweep, queue, turns: turnsCommand, land, nightly, rebase, push, pr, merge, pull, commit: commitIn, uncommit, discard, resolve, aside, resume, drop, review: reviewLane }
 
 const main = () => {
     const argv = process.argv.slice(2)
@@ -1506,7 +1548,7 @@ const main = () => {
         process.exit(ran.status ?? 1)
     }
     if (!command || !(command in COMMANDS)) {
-        console.error(`\n  usage: lane <init|adopt|new|list|sweep|queue|land|nightly|rebase|push|pr|merge|pull|commit|uncommit|discard|resolve|aside|resume|drop|review|web> [name] [--base <ref>] [--carry [--from <lane>] [--after <commit>]] [--pr <number>] [--approve|--request-changes|--comment] [--install|--uninstall [--yes]] [--existing] [--no-provision] [--no-seed] [--no-sweep] [--force] [--dry-run] [--continue|--abort] [--onto <commit>] [--force-with-lease] [--main] [--draft] [--ready] [--push] [--reviewer <login,…>] [-m <message>] [--amend|--reword] [-- <file>…]\n`)
+        console.error(`\n  usage: lane <init|adopt|new|list|sweep|queue|turns|land|nightly|rebase|push|pr|merge|pull|commit|uncommit|discard|resolve|aside|resume|drop|review|web> [name] [--base <ref>] [--carry [--from <lane>] [--after <commit>]] [--pr <number>] [--approve|--request-changes|--comment] [--install|--uninstall [--yes]] [--existing] [--no-provision] [--no-seed] [--no-sweep] [--force] [--dry-run] [--continue|--abort] [--onto <commit>] [--force-with-lease] [--main] [--draft] [--ready] [--push] [--reviewer <login,…>] [-m <message>] [--amend|--reword] [-- <file>…]\n`)
         process.exit(2)
     }
 
@@ -1569,6 +1611,7 @@ const main = () => {
     if (command === 'new') return create(config, name, options)
     if (command === 'list') return list(config)
     if (command === 'queue') return process.exit(queue(config, name))
+    if (command === 'turns') return process.exit(turnsCommand(config, positional[0], positional[1]))
     if (command === 'land') return land(config, name, options)
     if (command === 'nightly') return nightly(config, options)
     if (command === 'rebase') return rebase(config, name, options)

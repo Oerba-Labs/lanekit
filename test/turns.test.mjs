@@ -1,0 +1,344 @@
+/**
+ * Gate turns (`gate.turns` in lane.config.json; lib/turns.mjs), asked of scratch repositories with a turns folder of
+ * their own. Two lanes asked at once are verified one after the other, never side by side; a verifying asked for with
+ * --queue, its asker gone at once, is still run and recorded where `land` reads it; a green holds the turn until its lane
+ * lands, a person lets it go, or its minutes run out, and nothing lands by itself; a lane whose rebase stops is stopped
+ * alone and the next is verified; tickets with no runner are taken up by `lane turns`; the order holds a lane behind the
+ * one it collides with; MCP's lanes says a lane's place, and that no session works in a lane; and the config refuses a
+ * setting it does not know. A project without turns verifies at once and leaves no turns folder.
+ *
+ *     node --test
+ *
+ * Needs git and node; leaves nothing.
+ */
+
+import assert from 'node:assert/strict'
+import { execFileSync, spawn, spawnSync } from 'node:child_process'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import readline from 'node:readline'
+import { after, before, test } from 'node:test'
+
+import { loadConfig } from '../lib/config.mjs'
+import { listRuns } from '../lib/runs.mjs'
+import { ask, endedOf, pickNext, runnerOf, turnOf, turnsOf } from '../lib/turns.mjs'
+
+const KIT = path.resolve(path.dirname(new URL(import.meta.url).pathname), '..')
+let scratch
+let turnsFolder
+let env
+const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim()
+// eslint-disable-next-line no-control-regex
+const plain = (text) => text.replace(/\x1b\[[0-9;]*m/g, '')
+const lane = (cwd, ...args) => {
+    const done = spawnSync(process.execPath, [path.join(KIT, 'dev', 'lane.mjs'), ...args], { cwd, env, encoding: 'utf8' })
+    return { code: done.status, out: plain(`${done.stdout}${done.stderr}`) }
+}
+/** A verifying, run as a person runs it, and waited for: `{ code, out }`. */
+const verify = (cwd, ...args) => new Promise((resolve) => {
+    const child = spawn(process.execPath, [path.join(KIT, 'dev', 'gate.mjs'), ...args], { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] })
+    let out = ''
+    child.stdout.on('data', (chunk) => { out += chunk })
+    child.stderr.on('data', (chunk) => { out += chunk })
+    child.on('close', (code) => resolve({ code, out: plain(out) }))
+})
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
+/** Until `check` answers, or a deadline: what it answered. */
+const until = async (check, what, ms = 30000) => {
+    const deadline = Date.now() + ms
+    for (;;) {
+        const answer = check()
+        if (answer) return answer
+        if (Date.now() > deadline) assert.fail(`waited ${ms / 1000}s for ${what}`)
+        await sleep(50)
+    }
+}
+const runnerGone = () => until(() => !runnerOf(env)?.alive, 'the runner to finish')
+
+/**
+ * A repository with lanes and gate turns as given (left out where undefined), whose one step writes when it starts and
+ * ends, by the lane's folder, into `order` beside it, a second apart: two verifyings side by side would interleave.
+ */
+const project = (slug, turns) => {
+    const repo = path.join(scratch, 'work', slug)
+    fs.mkdirSync(repo, { recursive: true })
+    const order = path.join(scratch, `${slug}.order`)
+    const step = `echo "start $(basename "$PWD")" >> '${order}'; sleep 1; echo "end $(basename "$PWD")" >> '${order}'`
+    const config = {
+        name: slug, slug, integrationBranch: 'main', roots: {},
+        gate: {
+            sides: {}, seam: [], generated: [],
+            tiers: { 1: { label: 'the quick tests', steps: [{ what: 'running the quick tests', command: 'sh', args: ['-c', step] }] } },
+            greenOnNewest: true,
+            ...(turns === undefined ? {} : { turns })
+        },
+        lane: { portBase: 19801, portCeiling: 19899, copyOnCreate: [], linkOnCreate: [], env: { file: '.env', portKey: 'PORT', perLane: {} }, makeDirs: [], seed: [], provision: [] }
+    }
+    fs.writeFileSync(path.join(repo, 'lane.config.json'), JSON.stringify(config, null, 2))
+    fs.writeFileSync(path.join(repo, '.gitignore'), '.env\n.lanekit/\n')
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'one\n')
+    git(repo, 'init', '-q', '-b', 'main')
+    git(repo, 'add', '-A')
+    git(repo, 'commit', '-qm', 'Begin')
+    return { repo, order, said: () => (fs.existsSync(order) ? fs.readFileSync(order, 'utf8').trim().split('\n') : []) }
+}
+/** A lane of `repo` with one commit of its own, writing `file` (its own name's, unless given). */
+const laneWith = (repo, name, file = `${name}.txt`, text = `${name}\n`) => {
+    const made = lane(repo, 'new', name)
+    assert.equal(made.code, 0, made.out)
+    const dir = path.join(path.dirname(repo), `${path.basename(repo)}-${name}`)
+    fs.writeFileSync(path.join(dir, file), text)
+    git(dir, 'add', '-A')
+    git(dir, 'commit', '-qm', `Change ${file} in ${name}`)
+    return dir
+}
+const ended = (repo, slug, name) => endedOf({ repo, slug, lane: name }, env)
+
+before(() => {
+    scratch = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'lanekit-turns-')))
+    turnsFolder = path.join(scratch, 'turns')
+    env = {
+        ...process.env,
+        GIT_AUTHOR_NAME: 'Test', GIT_AUTHOR_EMAIL: 'test@example.invalid',
+        GIT_COMMITTER_NAME: 'Test', GIT_COMMITTER_EMAIL: 'test@example.invalid',
+        LANEKIT_PORTS: '',
+        LANEKIT_TURNS: turnsFolder,
+        LANEKIT_TURNS_POLL_MS: '100',
+        XDG_STATE_HOME: path.join(scratch, 'state')
+    }
+    delete env.LAB_RESULTS
+    delete env.LANEKIT_TURN
+    delete env.LANEKIT_TURNS_MINUTE_MS
+})
+after(async () => {
+    const runner = runnerOf(env)
+    if (runner?.alive) process.kill(runner.pid)
+    if (scratch) fs.rmSync(scratch, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 })
+})
+
+test('two lanes asked at once are verified one after the other, each in its turn, and both recorded', async () => {
+    const { repo, said } = project('turns-two', { landWithin: 0 })
+    const first = laneWith(repo, 'first')
+    const second = laneWith(repo, 'second')
+    const [one, two] = await Promise.all([verify(first), sleep(150).then(() => verify(second))])
+    assert.equal(one.code, 0, one.out)
+    assert.equal(two.code, 0, two.out)
+    assert.match(one.out, /asked for a turn: this project verifies one lane at a time on this machine/)
+    assert.match(two.out, /waiting for its turn: 1st in line, after first verifying/)
+    assert.match(two.out, /VERIFIED/, 'the follower shows the verifying as the runner ran it')
+    assert.deepEqual(said(), ['start turns-two-first', 'end turns-two-first', 'start turns-two-second', 'end turns-two-second'])
+    for (const [name, dir] of [['first', first], ['second', second]]) {
+        const last = ended(repo, 'turns-two', name)
+        assert.equal(last.code, 0)
+        assert.match(last.said, /^VERIFIED · /)
+        assert.ok(listRuns(repo).some((run) => run.id === last.run && run.result === 'passed' && run.sha === git(dir, 'rev-parse', 'HEAD')))
+    }
+    await runnerGone()
+})
+
+test('a verifying asked with --queue returns at once, and is run and recorded with nobody waiting for it', async () => {
+    const { repo } = project('turns-queued', { landWithin: 0 })
+    const dir = laneWith(repo, 'alone')
+    const asked = await verify(dir, '--queue')
+    assert.equal(asked.code, 0, asked.out)
+    assert.match(asked.out, /\[turn\] ticket \S+-alone/)
+    const last = await until(() => ended(repo, 'turns-queued', 'alone'), 'its turn to end')
+    assert.equal(last.code, 0, fs.readFileSync(last.log, 'utf8'))
+    const queued = lane(repo, 'queue')
+    assert.match(queued.out, /alone +1 +land now/, 'its green is where land reads it')
+    assert.match(queued.out, /verifying on this machine, one lane at a time \(gate\.turns\):\n +nothing verifying and nobody waiting/)
+    await runnerGone()
+})
+
+test('a green holds the turn until its lane lands; the next is verified after; nothing lands by itself, and a hold can be let go', async () => {
+    const { repo, said } = project('turns-hold', { landWithin: 1 })
+    const first = laneWith(repo, 'first')
+    const second = laneWith(repo, 'second')
+    assert.equal((await verify(first, '--queue')).code, 0)
+    assert.equal((await verify(second, '--queue')).code, 0)
+    await until(() => turnOf(env)?.phase === 'landing' && turnOf(env).ticket.lane === 'first', 'first\'s hold for its landing')
+    await sleep(600)
+    assert.deepEqual(said(), ['start turns-hold-first', 'end turns-hold-first'], 'second waits while first holds the turn')
+    const shown = lane(repo, 'turns')
+    assert.match(shown.out, /first: verified, held for its landing until \d\d:\d\d/)
+    assert.match(shown.out, /1st waiting: second, asked at/)
+
+    const landed = lane(repo, 'land', 'first')
+    assert.equal(landed.code, 0, landed.out)
+    await until(() => ended(repo, 'turns-hold', 'first')?.held, 'first\'s hold to end')
+    assert.equal(ended(repo, 'turns-hold', 'first').held.why, 'landed')
+    await until(() => turnOf(env)?.phase === 'landing' && turnOf(env).ticket.lane === 'second', 'second\'s turn and its hold')
+    assert.deepEqual(said().slice(2), ['start turns-hold-second', 'end turns-hold-second'])
+    assert.notEqual(spawnSync('git', ['cat-file', '-e', 'main:second.txt'], { cwd: repo }).status, 0, 'nothing lands by itself')
+
+    const dropped = lane(repo, 'turns', 'drop', 'second')
+    assert.equal(dropped.code, 0, dropped.out)
+    assert.match(dropped.out, /second's hold on the turn for its landing is let go/)
+    await until(() => ended(repo, 'turns-hold', 'second')?.held, 'second\'s hold to end')
+    assert.equal(ended(repo, 'turns-hold', 'second').held.why, 'let go')
+    await runnerGone()
+    assert.notEqual(spawnSync('git', ['cat-file', '-e', 'main:second.txt'], { cwd: repo }).status, 0, 'still not landed')
+})
+
+test('a hold ends when its minutes run out, and the next lane is verified', async () => {
+    const { repo, said } = project('turns-timeout', { landWithin: 1 })
+    const first = laneWith(repo, 'first')
+    const second = laneWith(repo, 'second')
+    const short = { ...env, LANEKIT_TURNS_MINUTE_MS: '400' }
+    const queued = (dir) => spawnSync(process.execPath, [path.join(KIT, 'dev', 'gate.mjs'), '--queue'], { cwd: dir, env: short, encoding: 'utf8' })
+    assert.equal(queued(first).status, 0)
+    assert.equal(queued(second).status, 0)
+    await until(() => ended(repo, 'turns-timeout', 'second')?.held, 'both turns and both holds')
+    assert.match(ended(repo, 'turns-timeout', 'first').held.why, /^not landed within 1 minute$/)
+    assert.deepEqual(said(), ['start turns-timeout-first', 'end turns-timeout-first', 'start turns-timeout-second', 'end turns-timeout-second'])
+    for (const name of ['first', 'second']) assert.notEqual(spawnSync('git', ['cat-file', '-e', `main:${name}.txt`], { cwd: repo }).status, 0, `${name} did not land by itself`)
+    await runnerGone()
+})
+
+test('a lane whose rebase stops is stopped alone: said so, and the next lane is verified', async () => {
+    const { repo } = project('turns-conflict', { landWithin: 0 })
+    const clashing = laneWith(repo, 'clashing', 'app.txt', 'the lane\'s\n')
+    const fine = laneWith(repo, 'fine')
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'main\'s\n')
+    git(repo, 'commit', '-qam', 'Change app.txt on main')
+    const [stopped, verified] = await Promise.all([verify(clashing), sleep(150).then(() => verify(fine))])
+    assert.equal(stopped.code, 1, stopped.out)
+    assert.match(stopped.out, /does not apply to main any more/)
+    assert.equal(verified.code, 0, verified.out)
+    const last = ended(repo, 'turns-conflict', 'clashing')
+    assert.equal(last.run, null, 'nothing ran, so no run was recorded')
+    assert.match(last.said, /^FAILED · rebase/)
+    assert.equal(git(clashing, 'status', '--porcelain'), '', 'the rebase was put back')
+    const shown = lane(repo, 'turns')
+    assert.match(shown.out, /did not pass:\n +clashing: FAILED · rebase/)
+    await runnerGone()
+})
+
+test('tickets that wait with no runner are taken up by lane turns', async () => {
+    const { repo } = project('turns-stranded', { landWithin: 0 })
+    const dir = laneWith(repo, 'left')
+    ask({ repo, slug: 'turns-stranded', lane: 'left', worktree: dir, args: [], env })
+    assert.equal(runnerOf(env)?.alive ?? false, false)
+    const shown = lane(repo, 'turns')
+    assert.match(shown.out, /tickets were waiting with nothing to take them: started the runner/)
+    const last = await until(() => ended(repo, 'turns-stranded', 'left'), 'its turn to end')
+    assert.equal(last.code, 0)
+    await runnerGone()
+})
+
+test('the order: first asked first, except a lane held behind another that has a ticket of its own', () => {
+    const tickets = [{ id: 'a', repo: '/r', lane: 'x' }, { id: 'b', repo: '/r', lane: 'y' }, { id: 'c', repo: '/other', lane: 'x' }]
+    assert.equal(pickNext(tickets, () => []).id, 'a')
+    assert.equal(pickNext(tickets, (ticket) => (ticket.id === 'a' ? ['y'] : [])).id, 'b', 'x lands after y, so y goes first')
+    assert.equal(pickNext(tickets, (ticket) => (ticket.id === 'a' ? ['z'] : [])).id, 'a', 'z has no ticket: x is not held for it')
+    assert.equal(pickNext(tickets.slice(0, 1).concat(tickets[2]), (ticket) => (ticket.id === 'a' ? ['x'] : [])).id, 'a', 'another repository\'s lane of the same name holds nothing')
+    assert.equal(pickNext([], () => []), null)
+})
+
+test('MCP\'s lanes says a lane\'s place in the line, and that no session works in a lane', async () => {
+    const { repo } = project('turns-words', { landWithin: 0 })
+    laneWith(repo, 'held')
+    const worked = laneWith(repo, 'worked')
+    // A ticket with nothing to take it, so it stays where it is while lanes is read.
+    ask({ repo, slug: 'turns-words', lane: 'held', worktree: path.join(path.dirname(repo), 'turns-words-held'), args: [], env })
+    // A session at work in one lane, as its hooks report it (lib/agents.mjs): this process, alive.
+    const agents = path.join(scratch, 'state', 'lanekit', 'agents')
+    fs.mkdirSync(agents, { recursive: true })
+    fs.writeFileSync(path.join(agents, 'claude-turns-words.json'), JSON.stringify({
+        key: 'claude-turns-words', agent: 'claude', host: os.hostname(), session: 'turns-words', cwd: worked, state: 'thinking', at: Date.now(), pid: process.pid
+    }))
+    const server = spawn(process.execPath, [path.join(KIT, 'bin', 'mcp.mjs')], { cwd: os.tmpdir(), env: { ...env, LANEKIT_PROJECT: repo }, stdio: ['pipe', 'pipe', 'inherit'] })
+    try {
+        const answer = await new Promise((resolve) => {
+            readline.createInterface({ input: server.stdout }).on('line', (line) => { const message = JSON.parse(line); if (message.id === 1) resolve(message) })
+            server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'lanes', arguments: {} } })}\n`)
+        })
+        const text = answer.result.content.map((part) => part.text).join('\n')
+        assert.match(text, /Verifying on this machine, one lane at a time \(gate\.turns\): 1st waiting: held, asked at \d\d:\d\d; nothing is taking turns/)
+        const heldLine = text.split('\n- ').find((part) => part.startsWith('held '))
+        const workedLine = text.split('\n- ').find((part) => part.startsWith('worked '))
+        assert.match(heldLine, /waiting for a turn to verify: 1st of 1 waiting/)
+        assert.match(heldLine, /no session is working in it \(anything last happened in it \d+ minutes? ago\)/)
+        assert.doesNotMatch(workedLine, /no session is working in it/)
+    } finally {
+        server.stdin.end()
+        fs.rmSync(path.join(agents, 'claude-turns-words.json'), { force: true })
+        fs.rmSync(path.join(turnsFolder, 'tickets'), { recursive: true, force: true })
+    }
+})
+
+test('MCP\'s verify asks for a turn, follows it, and says how it ended as a press would', async () => {
+    const { repo } = project('turns-mcp-verify', { landWithin: 0 })
+    laneWith(repo, 'asked')
+    const server = spawn(process.execPath, [path.join(KIT, 'bin', 'mcp.mjs')], { cwd: os.tmpdir(), env: { ...env, LANEKIT_PROJECT: repo }, stdio: ['pipe', 'pipe', 'inherit'] })
+    try {
+        const answer = await new Promise((resolve) => {
+            readline.createInterface({ input: server.stdout }).on('line', (line) => { const message = JSON.parse(line); if (message.id === 1) resolve(message) })
+            server.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/call', params: { name: 'verify', arguments: { lane: 'asked' } } })}\n`)
+        })
+        const text = answer.result.content.map((part) => part.text).join('\n')
+        assert.equal(answer.result.isError, false, text)
+        assert.match(text, /^asked is verified\./)
+        assert.match(text, /\$ verify asked, in its turn on this machine \(gate\.turns\)/)
+        assert.match(text, /VERIFIED {2}· {2}asked/)
+    } finally {
+        server.stdin.end()
+    }
+    await runnerGone()
+})
+
+test('a ticket waits while its project\'s full suite runs on main, and is verified once it has ended', async () => {
+    const { repo, said } = project('turns-full', { landWithin: 0 })
+    const dir = laneWith(repo, 'after')
+    // A full run under way, as full.mjs writes one down: `running`, with a process that is there (this one).
+    const runs = path.join(repo, '.lanekit', 'runs')
+    fs.mkdirSync(runs, { recursive: true })
+    const record = path.join(runs, '2026-12-15T00-00-00Z-1-full.json')
+    const running = { id: '2026-12-15T00-00-00Z-1-full', kind: 'full', why: 'nightly', branch: 'main', sha: git(repo, 'rev-parse', 'main'), worktree: repo, result: 'running', pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }
+    fs.writeFileSync(record, JSON.stringify(running))
+    assert.equal((await verify(dir, '--queue')).code, 0)
+    await until(() => turnOf(env)?.phase === 'full', 'the runner to wait for the full suite')
+    assert.match(lane(repo, 'turns').out, /turns-full's full suite on main: under way since \d\d:\d\d, and its lanes wait for it/)
+    await sleep(500)
+    assert.deepEqual(said(), [], 'nothing verified while the full suite runs')
+    fs.writeFileSync(record, JSON.stringify({ ...running, result: 'passed' }))
+    const last = await until(() => ended(repo, 'turns-full', 'after'), 'its turn to end')
+    assert.equal(last.code, 0)
+    await runnerGone()
+})
+
+test('a project without gate.turns verifies at once and leaves no turns folder', async () => {
+    const elsewhere = path.join(scratch, 'turns-none-folder')
+    const { repo } = project('turns-none', undefined)
+    const dir = laneWith(repo, 'plain')
+    const ran = await new Promise((resolve) => {
+        const child = spawn(process.execPath, [path.join(KIT, 'dev', 'gate.mjs')], { cwd: dir, env: { ...env, LANEKIT_TURNS: elsewhere }, stdio: ['ignore', 'pipe', 'pipe'] })
+        let out = ''
+        child.stdout.on('data', (chunk) => { out += chunk })
+        child.on('close', (code) => resolve({ code, out: plain(out) }))
+    })
+    assert.equal(ran.code, 0, ran.out)
+    assert.doesNotMatch(ran.out, /a turn|its turn|in line/)
+    assert.equal(fs.existsSync(elsewhere), false)
+})
+
+test('gate.turns is refused unless true, false, or { landWithin } in whole minutes up to 240', () => {
+    const at = path.join(scratch, 'work', 'turns-config')
+    fs.mkdirSync(at, { recursive: true })
+    const withTurns = (turns) => {
+        fs.writeFileSync(path.join(at, 'lane.config.json'), JSON.stringify({
+            name: 'c', slug: 'c', integrationBranch: 'main', roots: {},
+            gate: { sides: {}, seam: [], generated: [], tiers: { 1: { label: 't', steps: [{ what: 't', command: 'true', args: [] }] } }, turns },
+            lane: { portBase: 19901, portCeiling: 19999, copyOnCreate: [], linkOnCreate: [], env: { file: '.env', portKey: 'PORT', perLane: {} }, makeDirs: [], seed: [], provision: [] }
+        }))
+        return loadConfig(at)
+    }
+    assert.deepEqual(turnsOf(withTurns(true)), { landWithin: 15 })
+    assert.deepEqual(turnsOf(withTurns({ landWithin: 0, note: ['why'] })), { landWithin: 0 })
+    assert.equal(turnsOf(withTurns(false)), null)
+    assert.throws(() => withTurns('yes'), /gate\.turns is "yes": it must be true, \{ "landWithin": 15 \}/)
+    assert.throws(() => withTurns({ landWithin: -1 }), /gate\.turns\.landWithin is -1: it is whole minutes from 0 \(no hold\) to 240/)
+    assert.throws(() => withTurns({ landWithin: 241 }), /gate\.turns\.landWithin is 241/)
+    assert.throws(() => withTurns({ every: 1 }), /gate\.turns has "every", which it does not know/)
+})

@@ -561,6 +561,8 @@ code --install-extension ~/.lanekit/vscode/lanekit-<version>.vsix
 ./<project> lane new --pr <n>    review somebody's pull request in a lane of its own, review-<n>
 ./<project> lane list            what exists, each lane's port, and what is serving
 ./<project> lane queue [name]    which lane should land next, and which would collide
+./<project> lane turns           where the project verifies in turns (gate.turns): whose turn it is, and who waits;
+                                 drop <name> takes a lane out of the line, or ends its hold for its landing
 ./<project> verify               in a lane: is this branch ready to merge? (gate, its old name, too)
 ./<project> lane land <name>     in main: merge a lane that is verified, then sweep it
 ./<project> lane nightly         run the full suite (gate.full) on main's newest commit, in a scratch copy;
@@ -598,7 +600,8 @@ branch; from a fork, GitHub's copy of its head; never with `--base`, `--existing
 `--install` to build the lane's own copies of what would otherwise be shared, `--no-seed` to
 skip filling what it must own, and `--no-provision` to make the folder and stop. `verify` takes
 `--fast` (tier 1 whatever the change earns; it says `INCOMPLETE` rather than `VERIFIED`),
-`--tier <n>` and `--json`. `land` and `sweep` take `--dry-run`, and so does `lane nightly --install`.
+`--tier <n>` and `--json`, and, where the project verifies in turns, `--queue` (ask for the turn and return at once).
+`land` and `sweep` take `--dry-run`, and so does `lane nightly --install`.
 
 ## What the tests said: `$LAB_RESULTS`
 
@@ -785,6 +788,33 @@ as a lane is. It is not a worktree, so it is never listed as a lane. One run use
 under way leaves it to run main's newest commit next, and `lane nightly` leaves it be. Each run's output is in a log beside it, which `lanes`
 names when a run failed. The steps come from the commit's own `lane.config.json`.
 
+## Verifying in turns: `gate.turns`
+
+A project whose verifying is heavy can verify one lane at a time on a machine and no more: two side by side each slow
+the other, and a test that times itself fails in both. With `gate.turns`, `verify` in a lane asks for a turn instead of
+starting, and lanekit takes the turns itself:
+
+- **A ticket, and one runner.** The ask writes a ticket in the person's state folder on that machine
+  (`~/.local/state/lanekit/turns/<machine>/`, or `LANEKIT_TURNS`) and starts the runner where none is running: one process,
+  detached, which verifies the lanes one at a time, exactly as each lane's own `verify` would, and exits when nobody
+  waits. A tree that is not clean is refused at the ask, as it always was.
+- **Nobody has to wait for it.** `verify` follows its ticket, saying its place and then showing the verifying as it
+  runs; leave it, or ask with `--queue`, and the lane is verified all the same, its result recorded where `land` reads
+  it. So a lane asked for by an agent whose session has since ended is still verified.
+- **The order.** First asked, first verified; except that a lane the landing order holds behind another (`hold the
+  gate`) waits while that other has a ticket too. A project's full suite under way on main (`gate.full`) is waited for.
+- **A green waits for its landing.** A lane that comes out green holds the turn for `landWithin` minutes, or until it
+  lands, its commit moves or `lane turns drop` lets it go: a landing during the next lane's verifying would void that one
+  where a project lands only on a green since the last landing (`greenOnNewest`). Nothing lands by itself; the hold only
+  keeps the machine free while a person says yes.
+- **Every verifying waits**, `--fast` too: one at a time is the point.
+
+`lane turns` shows whose turn it is and who waits, in the order asked, and the last turns of this repository's lanes
+that did not pass; where tickets wait with nothing to take them (the machine restarted), it starts the runner.
+`lanes` says each lane's place, and, from the reports agents make of themselves, which lanes no session is working
+in. The runner's own log is `runner.log` in that folder, and each turn's output is kept in `logs/` beside it. The
+runner verifies with the environment of whoever started it, as that person's terminal would.
+
 ## The config
 
 `lane.config.json`, at the root of the repository, holds everything that differs between
@@ -832,6 +862,7 @@ to its front end might say:
 | `gate.generated` | committed files a generator owns: regenerated and compared, so a stale one is caught |
 | `gate.full` | optional: the full suite, and when it runs: `when` is `nightly` (with `at`, `"HH:MM"` local time), `weekly` (with `on`, a day, and `at`), `after-land` or `before-land`; a nightly or weekly run may name `again`, a second time of day for a run the first did not make; `label` names it; `steps` as a tier's. Left out, nothing runs it ([the full suite](#the-full-suite-gatefull)) |
 | `gate.greenOnNewest` | optional: `true` counts a green toward a land only when no lane has landed on the integration branch since: a landing is a merge on its own line, which `land` always makes, so a commit made on the branch directly (a record written there) does not void a green. A lane verified before another landed then says `gate now`, and `land` refuses it (`newest`, which `--force` does not waive) until it is verified again, which rebases first. Left out or `false`, a green names the lane's own commit and a lane that merges cleanly lands on it: a merge no verification ran. A project whose branch takes squashed pull requests, which are not merges, is not covered by it |
+| `gate.turns` | optional: `true`, or `{ "landWithin": <minutes> }`, verifies one lane at a time on a machine, each in its turn, started by lanekit itself ([verifying in turns](#verifying-in-turns-gateturns)). A green holds the turn for `landWithin` minutes (15 where `true`; 0 holds none; at most 240) or until its lane lands. Left out or `false`, a lane is verified when it is asked, as always |
 | `verify` | the same as `gate`, by its new name: either is read, never both. `init` and `adopt` write `gate`, which a lanekit older than this one reads too |
 | `lane.portBase`, `portCeiling` | the window a lane's port comes from. A machine can take a share of it with `LANEKIT_PORTS="<slug>=<first>-<last>"`, which narrows it and never widens it |
 | `lane.staleAfterDays` | optional: after how many days with nothing done in it a lane is called quiet; fourteen when left out |
