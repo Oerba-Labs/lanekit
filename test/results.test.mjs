@@ -452,7 +452,7 @@ test('a gate that ran far more tests than the usual runs is not called slow, and
     // A test 'at most' as slow before is not named where the usual run ran markedly fewer tests.
     const now = { slowest: [{ name: 'big', seconds: 800 }, { name: 'old', seconds: 70 }] }
     const then = { slowest: Array.from({ length: SLOWEST }, (_, i) => ({ name: `t${i}`, seconds: 50 - i })) }
-    assert.deepEqual(testsGrown(now, then, { ranMore: true }), [], 'it may not have run then')
+    assert.deepEqual(testsGrown(now, then, { selects: true }), [], 'it may not have run then, whatever the counts')
     assert.equal(testsGrown(now, then).length, 2)
 })
 
