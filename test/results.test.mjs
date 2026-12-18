@@ -20,7 +20,7 @@ import path from 'node:path'
 import readline from 'node:readline'
 import { after, before, test } from 'node:test'
 
-import { countsSaid, grownSaid, LIMITS, parseJUnit, prepareResults, readResults, resultsFolderFor, SLOWEST, slowestLines, testsGrown, testsLines, testsShown } from '../lib/results.mjs'
+import { countsSaid, grownSaid, LIMITS, parseJUnit, prepareResults, readResults, resultsFolderFor, SLOWEST, slowestLines, testsGrown, testsLines, testsRan, testsShown } from '../lib/results.mjs'
 import { SLOWDOWN, slowdownLines, slowdownOf } from '../lib/runs.mjs'
 import { createService } from '../lib/service.mjs'
 import { repoState } from '../lib/state.mjs'
@@ -431,6 +431,29 @@ test('a slow-down is a passing run twice the median of its tier\'s last ten pass
     assert.equal(slowdownOf(now(1100), slowNow), null)
     assert.equal(slowdownOf(now(1100), slowNow.slice(4)).median, 26, 'two slow runs in: still said')
     assert.equal(slowdownOf({ ...now(60), id: usual[0].id }, usual), null, 'a run is never compared with itself')
+})
+
+test('a gate that ran far more tests than the usual runs is not called slow, and one that ran as many and grew still is', () => {
+    // homelab's: 247 entries, most skipped; a change that selects many runs 200 of them, and takes far longer for it.
+    const counts = (ran) => ({ files: 1, total: 247, passed: ran, skipped: 247 - ran, slowest: Array.from({ length: SLOWEST }, (_, i) => ({ name: `t${i}`, seconds: 78 - i })) })
+    const usual = [40, 45, 42, 41, 44].map((ran, i) => pastRun(20 - i, 60, { tests: counts(ran) }))
+    const wide = { ...pastRun(25, 900, { tests: counts(200) }), id: 'wide' }
+    assert.equal(testsRan(counts(47)), 47)
+    assert.equal(testsRan({ files: 1 }), null, 'a record without counts')
+    assert.equal(slowdownOf(wide, usual), null, 'no comparable run is left to be slow against')
+    const same = { ...pastRun(25, 900, { tests: counts(43) }), id: 'same' }
+    assert.ok(slowdownOf(same, usual), 'as many tests, fifteen times as long: still said')
+    // Runs of both kinds: the wide ones are compared with each other, and not with the narrow ones.
+    const wides = [190, 200, 210, 205, 195].map((ran, i) => pastRun(10 - i, 800, { tests: counts(ran) }))
+    assert.equal(slowdownOf(wide, [...usual, ...wides]), null, 'a wide run as slow as the wide runs before it')
+    assert.equal(slowdownOf({ ...wide, durationSeconds: 2000 }, [...usual, ...wides]).median, 800)
+    // Older records, with no counts, are comparable with anything, as they were.
+    assert.ok(slowdownOf(wide, [25, 24, 26, 25, 27].map((seconds, i) => pastRun(20 - i, seconds))))
+    // A test 'at most' as slow before is not named where the usual run ran markedly fewer tests.
+    const now = { slowest: [{ name: 'big', seconds: 800 }, { name: 'old', seconds: 70 }] }
+    const then = { slowest: Array.from({ length: SLOWEST }, (_, i) => ({ name: `t${i}`, seconds: 50 - i })) }
+    assert.deepEqual(testsGrown(now, then, { ranMore: true }), [], 'it may not have run then')
+    assert.equal(testsGrown(now, then).length, 2)
 })
 
 test('a slow-down names the tests that grew most and the steps, against the usual run, and says it does not fail', () => {
