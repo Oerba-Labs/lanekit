@@ -18,7 +18,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
-import { after, before, test } from 'node:test'
+import { after, afterEach, before, test } from 'node:test'
 
 import { loadConfig } from '../lib/config.mjs'
 import { listRuns } from '../lib/runs.mjs'
@@ -110,6 +110,16 @@ before(() => {
     delete env.LAB_RESULTS
     delete env.LANEKIT_TURN
     delete env.LANEKIT_TURNS_MINUTE_MS
+})
+// Whatever a test leaves, a failed one included: its runner is stopped (with it go its holds, which are the runner's own
+// and nobody else's) and its tickets taken away, so the next test starts on a machine with nothing held or waiting.
+afterEach(async () => {
+    const runner = runnerOf(env)
+    if (runner?.alive) {
+        try { process.kill(runner.pid, 'SIGTERM') } catch { /* gone already */ }
+        await until(() => !runnerOf(env)?.alive, 'the runner left by the test to stop', 15000).catch(() => {})
+    }
+    fs.rmSync(path.join(turnsFolder, 'tickets'), { recursive: true, force: true })
 })
 after(async () => {
     const runner = runnerOf(env)
