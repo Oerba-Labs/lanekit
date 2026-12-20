@@ -183,7 +183,7 @@ const laneWords = (repo, lane, agents = []) => {
     if (lane.behind) facts.push(`${lane.behind} behind ${base}`)
     if (lane.upstream) facts.push(lane.upstream.ahead || lane.upstream.behind ? `${lane.upstream.name}: ${lane.upstream.ahead} here not there, ${lane.upstream.behind} there not here${lane.upstream.foreign ? ` (${lane.upstream.foreign} of somebody else's)` : ''}` : `pushed to ${lane.upstream.name}`)
     else if (lane.kind === 'working' && !lane.review) facts.push('not pushed')
-    if (lane.gate) facts.push(`${lane.gate.result === 'passed' ? 'verified' : 'verification failed'} with ${repo.tiers?.[lane.gate.tier] ?? `tier ${lane.gate.tier}`}${lane.gate.current ? '' : ', on an older commit'}`)
+    if (lane.gate) facts.push(`${lane.gate.result === 'passed' ? 'verified' : lane.gate.result === 'void' ? 'verification slept through (the machine slept: not a verdict, gate again)' : 'verification failed'} with ${repo.tiers?.[lane.gate.tier] ?? `tier ${lane.gate.tier}`}${lane.gate.current ? '' : ', on an older commit'}`)
     // Where a land needs the full suite passed on the lane's commit too (gate.full, before-land): whether it has.
     if ('full' in lane && lane.kind === 'working' && !lane.review) facts.push(laneFullSaid(lane.full, repo.fullSuite?.label ?? 'the full suite'))
     if (lane.pull) facts.push(`#${lane.pull.number} ${lane.pull.draft && lane.pull.state === 'OPEN' ? 'draft' : String(lane.pull.state).toLowerCase()}${lane.pull.review ? `, ${lane.pull.review.toLowerCase().replaceAll('_', ' ')}` : ''}${lane.pull.checks && lane.pull.checks !== 'none' ? `, checks ${lane.pull.checks}` : ''}`)
