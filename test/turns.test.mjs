@@ -18,7 +18,7 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import readline from 'node:readline'
-import { after, before, test } from 'node:test'
+import { after, afterEach, before, test } from 'node:test'
 
 import { loadConfig } from '../lib/config.mjs'
 import { listRuns } from '../lib/runs.mjs'
@@ -111,6 +111,16 @@ before(() => {
     delete env.LANEKIT_TURN
     delete env.LANEKIT_TURNS_MINUTE_MS
 })
+// Whatever a test leaves, a failed one included: its runner is stopped (with it go its holds, which are the runner's own
+// and nobody else's) and its tickets taken away, so the next test starts on a machine with nothing held or waiting.
+afterEach(async () => {
+    const runner = runnerOf(env)
+    if (runner?.alive) {
+        try { process.kill(runner.pid, 'SIGTERM') } catch { /* gone already */ }
+        await until(() => !runnerOf(env)?.alive, 'the runner left by the test to stop', 15000).catch(() => {})
+    }
+    fs.rmSync(path.join(turnsFolder, 'tickets'), { recursive: true, force: true })
+})
 after(async () => {
     const runner = runnerOf(env)
     if (runner?.alive) process.kill(runner.pid)
@@ -151,34 +161,66 @@ test('a verifying asked with --queue returns at once, and is run and recorded wi
     await runnerGone()
 })
 
-test('a green holds the turn until its lane lands; the next is verified after; nothing lands by itself, and a hold can be let go', async () => {
+test('a green is held for its landing without keeping the next lane waiting; nothing lands by itself, and a hold can be let go', async () => {
     const { repo, said } = project('turns-hold', { landWithin: 1 })
     const first = laneWith(repo, 'first')
     const second = laneWith(repo, 'second')
     assert.equal((await verify(first, '--queue')).code, 0)
     assert.equal((await verify(second, '--queue')).code, 0)
-    await until(() => turnOf(env)?.phase === 'landing' && turnOf(env).ticket.lane === 'first', 'first\'s hold for its landing')
-    await sleep(600)
-    assert.deepEqual(said(), ['start turns-hold-first', 'end turns-hold-first'], 'second waits while first holds the turn')
+    await until(() => ended(repo, 'turns-hold', 'second')?.held === undefined && ended(repo, 'turns-hold', 'second'), 'second to be verified while first is held')
+    assert.deepEqual(said(), ['start turns-hold-first', 'end turns-hold-first', 'start turns-hold-second', 'end turns-hold-second'])
+    assert.equal(ended(repo, 'turns-hold', 'first').held, undefined, 'first is still held when second has been verified')
     const shown = lane(repo, 'turns')
     assert.match(shown.out, /first: verified, held for its landing until \d\d:\d\d/)
-    assert.match(shown.out, /1st waiting: second, asked at/)
-
-    const landed = lane(repo, 'land', 'first')
-    assert.equal(landed.code, 0, landed.out)
-    await until(() => ended(repo, 'turns-hold', 'first')?.held, 'first\'s hold to end')
-    assert.equal(ended(repo, 'turns-hold', 'first').held.why, 'landed')
-    await until(() => turnOf(env)?.phase === 'landing' && turnOf(env).ticket.lane === 'second', 'second\'s turn and its hold')
-    assert.deepEqual(said().slice(2), ['start turns-hold-second', 'end turns-hold-second'])
-    assert.notEqual(spawnSync('git', ['cat-file', '-e', 'main:second.txt'], { cwd: repo }).status, 0, 'nothing lands by itself')
+    assert.match(shown.out, /second: verified, held for its landing until \d\d:\d\d/, 'two holds are both said')
+    const placed = turnsShown(repo, env)
+    assert.deepEqual(placed.held.map((one) => one.lane), ['first', 'second'])
 
     const dropped = lane(repo, 'turns', 'drop', 'second')
     assert.equal(dropped.code, 0, dropped.out)
     assert.match(dropped.out, /second's hold on the turn for its landing is let go/)
     await until(() => ended(repo, 'turns-hold', 'second')?.held, 'second\'s hold to end')
     assert.equal(ended(repo, 'turns-hold', 'second').held.why, 'let go')
+    assert.equal(turnsShown(repo, env).held.length, 1, 'first stays held')
+
+    const landed = lane(repo, 'land', 'first')
+    assert.equal(landed.code, 0, landed.out)
+    await until(() => ended(repo, 'turns-hold', 'first')?.held, 'first\'s hold to end')
+    assert.equal(ended(repo, 'turns-hold', 'first').held.why, 'landed')
+    assert.notEqual(spawnSync('git', ['cat-file', '-e', 'main:second.txt'], { cwd: repo }).status, 0, 'nothing lands by itself')
+    // Landing after second's green was made voids it, as it always has.
+    assert.match(lane(repo, 'queue').out, /from before main's last landing/)
     await runnerGone()
-    assert.notEqual(spawnSync('git', ['cat-file', '-e', 'main:second.txt'], { cwd: repo }).status, 0, 'still not landed')
+})
+
+/** Steps that take `seconds` and say when they start and end, for a landing to come in the middle. */
+const slow = (order, seconds) => [{ what: 'running the slow tests', command: 'sh', args: ['-c', `echo "start $(basename "$PWD")" >> '${order}'; sleep ${seconds}; echo "end $(basename "$PWD")" >> '${order}'`] }]
+
+test('a landing while the next gate verifies stops it and starts it again on the newest, recorded as neither a green nor a red', async () => {
+    const order = path.join(scratch, 'turns-restart.order')
+    const { repo, said } = project('turns-restart', { landWithin: 1 }, slow(order, 5))
+    const first = laneWith(repo, 'first')
+    const second = laneWith(repo, 'second')
+    assert.equal((await verify(first, '--queue')).code, 0)
+    assert.equal((await verify(second, '--queue')).code, 0)
+    await until(() => said().includes('end turns-restart-first') && said().includes('start turns-restart-second'), 'second to start while first is held')
+    assert.equal(ended(repo, 'turns-restart', 'first').held, undefined, 'first is still held')
+    const landed = lane(repo, 'land', 'first')
+    assert.equal(landed.code, 0, landed.out)
+    await until(() => said().filter((line) => line === 'start turns-restart-second').length === 2, 'second to start again')
+    assert.equal(ended(repo, 'turns-restart', 'second'), null, 'the stopped gate left no ending: it is not a result of its branch')
+    assert.equal(listRuns(repo).filter((run) => run.branch === 'second' && run.result !== 'passed').length, 0, 'and no run, red or void')
+    const green = await until(() => ended(repo, 'turns-restart', 'second'), 'second to be verified on the newest', 60000)
+    assert.equal(green.code, 0, fs.readFileSync(green.log, 'utf8'))
+    assert.equal(spawnSync('git', ['merge-base', '--is-ancestor', 'main', 'second'], { cwd: repo }).status, 0, 'second was rebased onto what first landed')
+    assert.equal(spawnSync('git', ['cat-file', '-e', 'second:first.txt'], { cwd: repo }).status, 0)
+    const log = fs.readFileSync(path.join(turnsFolder, 'runner.log'), 'utf8')
+    assert.match(log, /turns-restart\/second: first landed on main \(\w{10}: .*\) while it was being verified/)
+    assert.match(log, /turns-restart\/second: restarted, at the front of the line/)
+    assert.match(lane(repo, 'queue').out, /second +1 +land now/, 'its second verifying is a green that lands')
+    await until(() => ended(repo, 'turns-restart', 'first')?.held?.why === 'landed', 'first\'s hold to be over')
+    lane(repo, 'turns', 'drop', 'second')
+    await runnerGone()
 })
 
 test('a hold ends when its minutes run out, and the next lane is verified', async () => {
