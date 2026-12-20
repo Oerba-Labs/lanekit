@@ -910,6 +910,7 @@ const landBlockOf = (repo, lane) => {
         case 'land now': return null
         case 'gate now':
             if (lane.gate?.current && lane.gate.result === 'failed') return 'Verification failed on this commit: fix it, commit, and verify it again'
+            if (lane.gate?.current && lane.gate.result === 'void') return 'Verify it again: the machine slept through the last verification, so it is no verdict on the branch'
             // Verified, and the full suite still to pass on this commit: said as that, not as a verification missing.
             if (queue.fullGreen === false && lane.gate?.current && lane.gate.result === 'passed' && !lane.gate.narrowed) {
                 return lane.full?.current && lane.full.result === 'failed'
@@ -950,6 +951,7 @@ const gateOf = (repo, lane, open = null) => {
     if (gate.result === 'passed' && gate.current && !gate.narrowed) node = state('done', `Verified · ${tier}${tests}${when}`, 'small')
     else if (gate.result === 'passed' && gate.current) node = state('warn', `Verified with ${tier} only; it earns ${tierName(repo, gate.earned)}${tests}${when}`, 'small')
     else if (gate.result === 'passed') node = state('quiet', `Verified on an older commit${when}`, 'small')
+    else if (gate.result === 'void') node = state('warn', `Verification slept through${gate.slept?.count > 1 ? ` (${gate.slept.count} times)` : ''}: the machine slept, so it is no verdict; verify again${gate.current ? '' : ' (an older commit)'}${when}`, 'small')
     else if (gate.current) node = state('risk', `Verification failed · ${tier}${tests}${when}`, 'small')
     else node = state('quiet', `Verification failed on an older commit${when}`, 'small')
     node.title = [`Tier ${gate.tier}`, exactly(gate.at), gate.current ? gate.tests?.unread : null].filter(Boolean).join('\n')

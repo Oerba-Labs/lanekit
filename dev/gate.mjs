@@ -37,6 +37,14 @@
  * passed, and recorded as a run of their own (lib/full.mjs); VERIFIED then
  * means both passed. Every other project's verifying is as it was.
  *
+ * A MACHINE THAT SLEPT IS NOT A RED BRANCH (18 Dec 2026, from homelab). A MacBook on battery idle-slept a minute into a
+ * gate, and the three tests that time themselves counted the sleep and failed: a red that was the machine's. So a gate is
+ * held awake from the moment it verifies (after any wait in line, which can be hours: whoever verifies holds it) to every
+ * way out of it, and the macOS sleep count is read at both ends (lib/sleep.mjs, as a full run does). A gate that FAILED
+ * with the count risen is recorded `void` with `slept: { count }`, said as SLEPT, and exits 1: it is no verdict on the
+ * branch, and no green either, so `land` refuses it exactly as it refuses a red, and the words say to gate again. One that
+ * passed stays passed, its sleep noted. Where the count cannot be read, a failed gate stays failed, as it always was.
+ *
  * IN TURN, WHERE THE PROJECT TAKES TURNS. A project whose `gate.turns` is set
  * verifies one lane at a time on a machine (lib/turns.mjs). Here that means a
  * ticket asked for, after the tree is found clean, and then this process only
@@ -50,10 +58,11 @@ import { execFileSync, spawnSync } from 'node:child_process'
 import path from 'node:path'
 
 import { configFor } from '../lib/config.mjs'
-import { fullGreenFor, fullLabelOf, fullOf, fullRecordOf } from '../lib/full.mjs'
+import { fullGreenFor, fullLabelOf, fullOf, fullRecordOf, platformOf } from '../lib/full.mjs'
 import { mainRepoFrom, prefixFor } from '../lib/lanes.mjs'
 import { listRuns, mintRunId, recordRun, slowdownLines, slowdownOf } from '../lib/runs.mjs'
 import { expanderFor, runSteps } from '../lib/steps.mjs'
+import { holdAwake, machineOf, timesSaid } from '../lib/sleep.mjs'
 import { tierFor } from '../lib/tiers.mjs'
 import { ask, follow, startRunner, turnsOf } from '../lib/turns.mjs'
 
@@ -153,6 +162,17 @@ if (turns && !inTurn) {
     log(`${DIM}leaving this takes nothing out of the line: lane turns drop ${lane} does${OFF}`)
     process.exit(await follow({ ticket, say: log }))
 }
+
+// ---------------------------------------------------------------------------
+// 1¾. verifying begins: the machine is held awake until this process ends, however it ends
+// ---------------------------------------------------------------------------
+
+// Here and not above the turn: a gate that only follows a ticket verifies nothing, and a wait in line holds nothing.
+const hold = holdAwake({ machine: machineOf({ platform: platformOf(process.env), env: process.env }), log })
+// Every way out lets go: a normal end, process.exit (fail, the banners) and a throw all reach 'exit'; a signal is turned
+// into one. A process killed outright is let go of by caffeinate's own -w.
+process.on('exit', hold.stop)
+for (const [signal, code] of [['SIGTERM', 143], ['SIGINT', 130], ['SIGHUP', 129]]) process.on(signal, () => process.exit(code))
 
 const branch = git(['rev-parse', '--abbrev-ref', 'HEAD'])
 const base = config.integrationBranch
@@ -308,6 +328,8 @@ log(`tier ${chosen}: ${plan.label}`)
 // too, and what the tests' JUnit in LAB_RESULTS said, counted and shown.
 const { steps, failures, tests } = await runSteps(plan.steps, { repo: REPO, config, log })
 const tierEnded = Date.now()
+// Counted at the tier's own end, so a sleep during the full suite that follows is not this record's.
+const tierSlept = hold.slept()
 
 /**
  * THE FULL SUITE, BEFORE A LAND (the owner, 26 Oct 2026). A project whose lane.config.json has `gate.full` with `when:
@@ -334,7 +356,7 @@ if (full?.when === 'before-land') {
             const ran = await runSteps(full.steps, { repo: REPO, config, log })
             fullRun = fullRecordOf({
                 why: 'before-land', full, branch, sha, worktree: REPO, began: begun,
-                ended: Date.now(), ...ran
+                ended: Date.now(), ...ran, slept: hold.slept()
             })
         }
     }
@@ -345,6 +367,9 @@ if (full?.when === 'before-land') {
 // ---------------------------------------------------------------------------
 
 const passed = failures.length === 0
+// A failure the machine slept through says nothing of the branch (see the header).
+const sleptThrough = !passed && Boolean(tierSlept)
+if (tierSlept) log(`${YELLOW}the machine slept ${timesSaid(tierSlept.count)} during this run: its times mean nothing${passed ? '' : ', and a failure is no verdict on the branch'}${OFF}`)
 const record = {
     id: mintRunId(`tier${chosen}`),
     kind: `tier${chosen}`,
@@ -352,7 +377,8 @@ const record = {
     branch,
     sha,
     worktree: REPO,
-    result: passed ? 'passed' : 'failed',
+    result: passed ? 'passed' : sleptThrough ? 'void' : 'failed',
+    ...(tierSlept ? { slept: tierSlept } : {}),
     narrowed: short,
     earned,
     why,
@@ -390,6 +416,13 @@ const fullPassed = !fullRun || fullRun.result === 'passed'
 
 if (options.json) console.log(JSON.stringify({ ...record, certifies: passed && !short && fullPassed, ...(fullRun ? { full: fullRun } : {}) }, null, 2))
 
+if (sleptThrough) {
+    console.error(`\n${YELLOW}[verify] ${failures.map((f) => f.what).join(', ')} failed, but the machine slept through it${OFF}\n`)
+    banner('SLEPT', YELLOW, `${branch}  ·  tier ${chosen}  ·  the machine slept ${timesSaid(tierSlept.count)}, so this is no verdict on the branch: gate again  ·  ${elapsed()}`)
+    console.log(`  run  → ${path.relative(REPO, recordFile)}\n`)
+    process.exit(1)
+}
+
 if (!passed) {
     console.error(`\n${RED}[verify] ${failures.map((f) => f.what).join(', ')} failed${OFF}\n`)
     banner('FAILED', RED, `${branch}  ·  tier ${chosen} failed  ·  ${elapsed()}`)
@@ -402,6 +435,13 @@ if (short) {
     console.log(`  This run is green for what it covered and is ${YELLOW}not${OFF} a green for the branch.`)
     console.log(`  Verify in full before landing (verify, without --fast): that is what certifies the sha.\n`)
     process.exit(0)
+}
+
+if (fullRun?.result === 'void') {
+    console.error(`\n${YELLOW}[verify] the full suite failed, but the machine slept through it: ${fullRun.failures.map((f) => f.what).join(', ')}${OFF}\n`)
+    banner('SLEPT', YELLOW, `${branch}  ·  tier ${chosen} green, the full suite (${fullLabelOf(full)}) slept through  ·  no verdict: gate again  ·  ${elapsed()}`)
+    console.log(`  run  → ${path.relative(REPO, fullFile)}\n`)
+    process.exit(1)
 }
 
 if (!fullPassed) {
