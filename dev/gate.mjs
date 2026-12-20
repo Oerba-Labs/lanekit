@@ -98,9 +98,28 @@ try {
 }
 
 const REPO = config.checkout
-const git = (args) => execFileSync('git', args, { cwd: REPO, encoding: 'utf8' }).trim()
+// A git call that dies of a signal (the turns runner stops a gate by signalling its whole process group, which reaches
+// a git call the gate is waiting on) is a stop, not a failure of the branch: the gate ends as the signal says, with one
+// line, as its own handlers below do, and records nothing. Without this, execFileSync throws and the gate ends by a
+// stack trace and exit 1 (seen 19 Dec 2026, beside another gate). A non-zero exit is not a signal and is handled as
+// ever. Added 20 Dec 2026, here and not at each call, so no git call can forget it.
+const STOPS = { SIGTERM: 143, SIGINT: 130, SIGHUP: 129 }
+const stoppedBy = (signal) => {
+    if (!(signal in STOPS)) return
+    console.error(`[verify] stopped by ${signal}`)
+    process.exit(STOPS[signal])
+}
+const git = (args) => {
+    try {
+        return execFileSync('git', args, { cwd: REPO, encoding: 'utf8' }).trim()
+    } catch (error) {
+        stoppedBy(error.signal)
+        throw error
+    }
+}
 const gitTry = (args) => {
     const result = spawnSync('git', args, { cwd: REPO, encoding: 'utf8' })
+    stoppedBy(result.signal)
     return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr ?? '').trim() }
 }
 
