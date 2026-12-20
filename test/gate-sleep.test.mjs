@@ -178,11 +178,13 @@ test('the machine is held awake while a gate verifies, and let go on a pass, a f
     assert.equal(failed.code, 1)
     await until(() => fail.letGo(), 'the hold to be given back after a failure')
 
-    // A signal, as the turns runner stops a verifying: the hold is given back, not left to its own end.
+    // A signal, as the turns runner's restart stops a verifying: to the gate's pid alone, so that it cannot reach a git
+    // call the gate is waiting on (a group signal did, 19 Dec 2026, and the gate ended by a stack trace; that is the next
+    // test's). The hold is given back, not left to its own end.
     const signal = stand('signal')
     const long = project('hold-signal', 'sleep 20')
     const killed = await verify(long.dir, [], awakeEnv(signal), (child) => {
-        until(() => fs.existsSync(signal.started), 'the hold to begin').then(() => process.kill(-child.pid, 'SIGTERM'))
+        until(() => fs.existsSync(signal.started), 'the hold to begin').then(() => process.kill(child.pid, 'SIGTERM'))
     })
     assert.equal(killed.code, 143, killed.out)
     await until(() => signal.letGo(), 'the hold to be given back after a signal')
@@ -192,6 +194,44 @@ test('the machine is held awake while a gate verifies, and let go on a pass, a f
     const off = project('hold-linux', 'echo ok')
     assert.equal((await verify(off.dir, [], { LANEKIT_CAFFEINATE: linux.script })).code, 0)
     assert.equal(fs.existsSync(linux.started), false, 'nothing is started off macOS')
+})
+
+test('a gate whose git call dies of SIGTERM ends 143 with one line and no stack trace, and records no red', async () => {
+    // A git of ours, first on the PATH, that kills itself with SIGTERM on the one call the gate makes first (20 Dec 2026).
+    const bin = path.join(scratch, 'killer-bin')
+    fs.mkdirSync(bin, { recursive: true })
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\ncase "$*" in *'diff --name-only'*) kill -TERM $$ ;; esac\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    const { repo, dir } = project('git-signal', 'echo ok')
+    const ran = await verify(dir, [], { PATH: `${bin}:${env.PATH}` })
+    assert.equal(ran.code, 143, ran.out)
+    assert.match(ran.out, /stopped by SIGTERM/)
+    assert.doesNotMatch(ran.out, /Error: Command failed|\n\s+at /, 'no stack trace')
+    assert.equal(runsOf(repo).length, 0, 'nothing recorded as a red of the branch')
+})
+
+test('a gate stopped during its rebase undoes the rebase before it ends 143, with one line and no run', async () => {
+    // A git of ours that, on `rebase main`, begins a real rebase (stopping on a conflict, so its state is on disk) and
+    // then dies of SIGTERM, as a group signal would take it part-way through (20 Dec 2026). The real git does the rest.
+    const bin = path.join(scratch, 'rebase-bin')
+    fs.mkdirSync(bin, { recursive: true })
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nif [ "$*" = "rebase main" ]; then '${real}' rebase main >/dev/null 2>&1; kill -TERM $$; fi\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    const { repo, dir } = project('rebase-signal', 'echo ok')
+    // Main moves on, and the lane's own file is changed there too, so the rebase must stop on a conflict.
+    fs.writeFileSync(path.join(dir, 'app.txt'), 'lane\n')
+    git(dir, 'commit', '-qam', 'Lane edit')
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'main\n')
+    git(repo, 'commit', '-qam', 'Main edit')
+    const before = git(dir, 'rev-parse', 'HEAD')
+    const ran = await verify(dir, [], { PATH: `${bin}:${env.PATH}` })
+    assert.equal(ran.code, 143, ran.out)
+    assert.match(ran.out, /stopped by SIGTERM/)
+    assert.doesNotMatch(ran.out, /Error: Command failed|\n\s+at /, 'no stack trace')
+    const gitDir = path.resolve(dir, git(dir, 'rev-parse', '--git-dir'))
+    for (const state of ['rebase-merge', 'rebase-apply']) assert.equal(fs.existsSync(path.join(gitDir, state)), false, `${state} is gone`)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), before, 'the lane is where it was')
+    assert.equal(runsOf(repo).length, 0, 'nothing recorded')
 })
 
 test('a gate that waits in line holds nothing; the turn that verifies holds, and an ending a sleep made is named SLEPT by lane turns', async () => {
