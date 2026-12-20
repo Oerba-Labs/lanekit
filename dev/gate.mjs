@@ -117,8 +117,12 @@ const git = (args) => {
         throw error
     }
 }
-const gitTry = (args) => {
+// `undo`, where a call leaves the lane half done (a rebase, a checkout), is run before the gate ends as the signal says,
+// so a stop never leaves somebody's lane part-way through it (20 Dec 2026). It is plain spawnSync, never gitTry, so a
+// second signal cannot start a second stop inside the first.
+const gitTry = (args, undo) => {
     const result = spawnSync('git', args, { cwd: REPO, encoding: 'utf8' })
+    if (result.signal && result.signal in STOPS && undo) spawnSync('git', undo, { cwd: REPO, encoding: 'utf8' })
     stoppedBy(result.signal)
     return { ok: result.status === 0, out: (result.stdout ?? '').trim(), err: (result.stderr ?? '').trim() }
 }
@@ -210,9 +214,9 @@ if (branch === base) {
     if (behind.ok && behind.out === '0') {
         log(`already on top of ${base}`)
     } else {
-        const rebase = gitTry(['rebase', base])
+        const rebase = gitTry(['rebase', base], ['rebase', '--abort'])
         if (!rebase.ok) {
-            gitTry(['rebase', '--abort'])
+            gitTry(['rebase', '--abort'], ['rebase', '--abort'])
             fail('rebase', `${branch} does not apply to ${base} any more.`,
                 `${rebase.err.split('\n').slice(0, 6).map((l) => `  ${l}`).join('\n')}\n\n` +
                 `  Nothing was changed — the rebase was aborted and you are back at ${wasAt.slice(0, 7)}.\n` +
@@ -286,7 +290,7 @@ for (const artifact of config.gate?.generated ?? []) {
     }
     const changed = gitTry(['status', '--porcelain', '--', ...artifact.outputs]).out
     if (changed) {
-        gitTry(['checkout', '--', ...artifact.outputs])
+        gitTry(['checkout', '--', ...artifact.outputs], ['checkout', '--', ...artifact.outputs])
         staleArtifacts.push(artifact)
     }
 }

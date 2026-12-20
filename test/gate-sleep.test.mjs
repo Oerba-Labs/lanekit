@@ -210,6 +210,30 @@ test('a gate whose git call dies of SIGTERM ends 143 with one line and no stack 
     assert.equal(runsOf(repo).length, 0, 'nothing recorded as a red of the branch')
 })
 
+test('a gate stopped during its rebase undoes the rebase before it ends 143, with one line and no run', async () => {
+    // A git of ours that, on `rebase main`, begins a real rebase (stopping on a conflict, so its state is on disk) and
+    // then dies of SIGTERM, as a group signal would take it part-way through (20 Dec 2026). The real git does the rest.
+    const bin = path.join(scratch, 'rebase-bin')
+    fs.mkdirSync(bin, { recursive: true })
+    const real = execFileSync('which', ['git'], { encoding: 'utf8' }).trim()
+    fs.writeFileSync(path.join(bin, 'git'), `#!/bin/sh\nif [ "$*" = "rebase main" ]; then '${real}' rebase main >/dev/null 2>&1; kill -TERM $$; fi\nexec '${real}' "$@"\n`, { mode: 0o755 })
+    const { repo, dir } = project('rebase-signal', 'echo ok')
+    // Main moves on, and the lane's own file is changed there too, so the rebase must stop on a conflict.
+    fs.writeFileSync(path.join(dir, 'app.txt'), 'lane\n')
+    git(dir, 'commit', '-qam', 'Lane edit')
+    fs.writeFileSync(path.join(repo, 'app.txt'), 'main\n')
+    git(repo, 'commit', '-qam', 'Main edit')
+    const before = git(dir, 'rev-parse', 'HEAD')
+    const ran = await verify(dir, [], { PATH: `${bin}:${env.PATH}` })
+    assert.equal(ran.code, 143, ran.out)
+    assert.match(ran.out, /stopped by SIGTERM/)
+    assert.doesNotMatch(ran.out, /Error: Command failed|\n\s+at /, 'no stack trace')
+    const gitDir = path.resolve(dir, git(dir, 'rev-parse', '--git-dir'))
+    for (const state of ['rebase-merge', 'rebase-apply']) assert.equal(fs.existsSync(path.join(gitDir, state)), false, `${state} is gone`)
+    assert.equal(git(dir, 'rev-parse', 'HEAD'), before, 'the lane is where it was')
+    assert.equal(runsOf(repo).length, 0, 'nothing recorded')
+})
+
 test('a gate that waits in line holds nothing; the turn that verifies holds, and an ending a sleep made is named SLEPT by lane turns', async () => {
     const counter = counterFile('turns')
     const held = stand('turns')
