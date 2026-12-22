@@ -27,7 +27,12 @@ const sh = (cwd, command, ...args) => execFileSync(command, args, { cwd, env, en
 const git = (cwd, ...args) => sh(cwd, 'git', ...args)
 const lane = (cwd, ...args) => sh(cwd, process.execPath, path.join(KIT, 'dev', 'lane.mjs'), ...args)
 
+// The gate's one step: wait while the file named in argv[1] exists (bounded), then 0.4 s more.
+const HOLD_SCRIPT = `const fs = require('node:fs'); const hold = process.argv[1]; const until = Date.now() + 30000;
+const wait = () => { if (fs.existsSync(hold) && Date.now() < until) return setTimeout(wait, 20); setTimeout(() => {}, 400) }; wait()`
+
 let scratch
+let HOLD
 let work
 let repo
 let server
@@ -54,12 +59,17 @@ const laneIn = async (name) => (await ask('api/state')).body.repos[0].lanes.find
 before(async () => {
     scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'lanekit-web-'))
     work = path.join(scratch, 'work')
+    HOLD = path.join(scratch, 'hold-the-gate')
     repo = path.join(work, 'demo')
     fs.mkdirSync(repo, { recursive: true })
     fs.writeFileSync(path.join(repo, 'lane.config.json'), JSON.stringify({
         name: 'Demo', slug: 'demo', integrationBranch: 'main', roots: {},
-        // A gate that takes a moment, so a second press can arrive while it runs.
-        gate: { sides: {}, seam: [], generated: [], tiers: { 1: { label: 'check', steps: [{ what: 'a short wait', command: 'sleep', args: ['0.4'] }] } } },
+        // A gate that takes a moment, so a second press can arrive while it runs. While the
+        // file HOLD exists it waits for the file to go, for 30 seconds at most, so a test that
+        // needs the gate under way can keep it so and then let it end (20 Dec 2026). A timed
+        // sleep alone was not enough: on a loaded machine the gate could end before the test's
+        // next request was served.
+        gate: { sides: {}, seam: [], generated: [], tiers: { 1: { label: 'check', steps: [{ what: 'a short wait', command: process.execPath, args: ['-e', HOLD_SCRIPT, HOLD] }] } } },
         lane: {
             portBase: 19901, portCeiling: 19999, copyOnCreate: ['.env'], linkOnCreate: [],
             env: { file: '.env', portKey: 'PORT', perLane: {} }, makeDirs: [], seed: [], provision: []
@@ -235,23 +245,32 @@ test('new makes a lane, and one repository runs one command at a time, the next 
     fs.writeFileSync(path.join(second, 'more.txt'), 'more\n')
     git(second, 'add', '-A')
     git(second, 'commit', '-qm', 'Add more')
-    const gate = await press({ repo: 'demo', verb: 'gate', lane: 'second' })
-    assert.equal(gate.status, 202)
-    const meanwhile = await press({ repo: 'demo', verb: 'fetch' })
-    assert.equal(meanwhile.status, 202)
-    assert.equal(meanwhile.body.state, 'queued', 'a second command waits while the gate runs')
-    const third = await press({ repo: 'demo', verb: 'fetch' })
-    assert.equal(third.body.state, 'queued')
-    const cancelled = await ask(`api/jobs/${third.body.id}/cancel`, { method: 'POST', headers: { 'x-lanes': '1' } })
-    assert.equal(cancelled.status, 200, 'one still waiting can be taken out of the line')
-    const refused = await ask(`api/jobs/${gate.body.id}/cancel`, { method: 'POST', headers: { 'x-lanes': '1' } })
-    assert.equal(refused.status, 409, 'one under way cannot')
-    const gated = await finished(gate.body.id)
-    assert.equal(gated.code, 0)
-    const fetched = await finished(meanwhile.body.id)
-    assert.equal(fetched.code, 0, fetched.output)
-    assert.ok(fetched.startedAt >= gated.endedAt, 'the second began only once the gate had ended')
-    assert.match((await finished(third.body.id)).output, /Cancelled before it ran/)
+    // The gate is held under way until the test has taken the third command out of the line,
+    // so that command is still waiting whatever the machine's load; the file is removed in
+    // `finally`, so a failed assertion cannot leave the gate running for its whole bound.
+    fs.writeFileSync(HOLD, 'held\n')
+    try {
+        const gate = await press({ repo: 'demo', verb: 'gate', lane: 'second' })
+        assert.equal(gate.status, 202)
+        const meanwhile = await press({ repo: 'demo', verb: 'fetch' })
+        assert.equal(meanwhile.status, 202)
+        assert.equal(meanwhile.body.state, 'queued', 'a second command waits while the gate runs')
+        const third = await press({ repo: 'demo', verb: 'fetch' })
+        assert.equal(third.body.state, 'queued')
+        const cancelled = await ask(`api/jobs/${third.body.id}/cancel`, { method: 'POST', headers: { 'x-lanes': '1' } })
+        assert.equal(cancelled.status, 200, 'one still waiting can be taken out of the line')
+        const refused = await ask(`api/jobs/${gate.body.id}/cancel`, { method: 'POST', headers: { 'x-lanes': '1' } })
+        assert.equal(refused.status, 409, 'one under way cannot')
+        fs.rmSync(HOLD, { force: true })
+        const gated = await finished(gate.body.id)
+        assert.equal(gated.code, 0)
+        const fetched = await finished(meanwhile.body.id)
+        assert.equal(fetched.code, 0, fetched.output)
+        assert.ok(fetched.startedAt >= gated.endedAt, 'the second began only once the gate had ended')
+        assert.match((await finished(third.body.id)).output, /Cancelled before it ran/)
+    } finally {
+        fs.rmSync(HOLD, { force: true })
+    }
 })
 
 test('a press under way is stopped where it is, with what it ran; one that has ended is not', async () => {
