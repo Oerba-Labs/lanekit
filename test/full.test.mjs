@@ -127,6 +127,20 @@ const settled = async (repo, test, seconds = 30) => {
     }
 }
 
+/**
+ * A process that is there and that `ps` shows as a full run does, `node …/dev/full.mjs`, doing nothing for a minute: for
+ * a test that needs a run under way and never one that ends. Stopped when its test is over.
+ */
+const standingFullRun = async (t) => {
+    const script = path.join(scratch, 'standing', 'dev', 'full.mjs')
+    fs.mkdirSync(path.dirname(script), { recursive: true })
+    fs.writeFileSync(script, 'setTimeout(() => {}, 60000)\n')
+    const child = spawn(process.execPath, [script], { stdio: 'ignore' })
+    t.after(() => child.kill('SIGKILL'))
+    await new Promise((resolve, reject) => { child.once('spawn', resolve); child.once('error', reject) })
+    return child.pid
+}
+
 /** A copy of this lanekit's code in a repository of its own, its main checkout, and a lane of it (a worktree). */
 const KITS = {}
 before(() => {
@@ -611,11 +625,11 @@ test('lane nightly runs the full suite on main\'s newest commit in a scratch cop
     assert.equal(runsOf(repo)[0].sha, git(repo, 'rev-parse', 'HEAD'))
 })
 
-test('lane nightly does not start a second run while one holds the scratch copy, and a run whose process is gone is said to have stopped', () => {
+test('lane nightly does not start a second run while one holds the scratch copy, and a run whose process is gone is said to have stopped', async (t) => {
     const repo = project('busy', { when: 'nightly', at: '23:30', steps: [step('running everything', 'true')] })
     const copy = scratchFor(repo, 'busy', env)
     fs.mkdirSync(path.dirname(copy), { recursive: true })
-    fs.writeFileSync(`${copy}.lock`, JSON.stringify({ pid: process.pid, sha: 'abcdef1234', why: 'after-land' }))
+    fs.writeFileSync(`${copy}.lock`, JSON.stringify({ pid: await standingFullRun(t), sha: 'abcdef1234', why: 'after-land' }))
     const busy = lane(repo, 'nightly')
     assert.equal(busy.code, 0)
     assert.match(busy.out, /a full run is under way already \(process \d+, on abcdef1234, after-land\): not starting another/)
@@ -636,11 +650,23 @@ test('lane nightly does not start a second run while one holds the scratch copy,
     assert.match(ran.out, /FULL SUITE PASSED/, 'a stopped run is no pass: it runs')
 })
 
+test('a scratch copy\'s lock left by a full run whose number is now another program\'s is taken over', (t) => {
+    const repo = project('reused-lock', { when: 'nightly', at: '23:30', steps: [step('running everything', 'true')] })
+    const copy = scratchFor(repo, 'reused-lock', env)
+    fs.mkdirSync(path.dirname(copy), { recursive: true })
+    const stranger = spawn('sleep', ['60'], { stdio: 'ignore' })
+    t.after(() => stranger.kill('SIGKILL'))
+    fs.writeFileSync(`${copy}.lock`, JSON.stringify({ pid: stranger.pid, sha: 'abcdef1234', why: 'after-land' }))
+    const ran = lane(repo, 'nightly')
+    assert.equal(ran.code, 0, ran.out)
+    assert.match(ran.out, /FULL SUITE PASSED/)
+})
+
 // ---------------------------------------------------------------------------
 // what lanes says of main's full suite
 // ---------------------------------------------------------------------------
 
-test('what lanes says of main\'s full suite: none yet, passed, running, failed with the step and its last lines, overdue, not installed', () => {
+test('what lanes says of main\'s full suite: none yet, passed, running, failed with the step and its last lines, overdue, not installed', async (t) => {
     const now = Date.parse('2026-10-26T12:00:00Z')
     const config = { slug: 'said', integrationBranch: 'main', gate: { full: { when: 'nightly', at: '03:00', label: 'every selftest', steps: [] } } }
     const head = 'a'.repeat(40)
@@ -664,7 +690,7 @@ test('what lanes says of main\'s full suite: none yet, passed, running, failed w
         '    three', '    four', '    five', '    six', '      selftest backup: FAILED'
     ])
     // A run under way since does not hide the failure, nor does one that stopped.
-    const running = record({ id: 'r', result: 'running', pid: process.pid, host: os.hostname(), startedAt: '2026-10-26T11:55:00Z' })
+    const running = record({ id: 'r', result: 'running', pid: await standingFullRun(t), host: os.hostname(), startedAt: '2026-10-26T11:55:00Z' })
     const both = say([running, failed])
     assert.match(both[0], /^FULL SUITE FAILED/)
     assert.equal(both.at(-1), 'Full suite (every selftest, nightly at 03:00): running on main at aaaaaaa since 5 minutes ago.')

@@ -802,7 +802,8 @@ starting, and lanekit takes the turns itself:
   runs; leave it, or ask with `--queue`, and the lane is verified all the same, its result recorded where `land` reads
   it. So a lane asked for by an agent whose session has since ended is still verified.
 - **The order.** First asked, first verified; except that a lane the landing order holds behind another (`hold the
-  gate`) waits while that other has a ticket too. A project's full suite under way on main (`gate.full`) is waited for.
+  gate`) waits while that other has a ticket too. A project's full suite under way on main (`gate.full`) is waited for, while the process it wrote down is still a full
+run: a number since given to another program is not.
 - **A green waits for its landing.** A lane that comes out green holds the turn for `landWithin` minutes, or until it
   lands, its commit moves or `lane turns drop` lets it go: a landing during the next lane's verifying would void that one
   where a project lands only on a green since the last landing (`greenOnNewest`). Nothing lands by itself; the hold only
