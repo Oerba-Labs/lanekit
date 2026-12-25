@@ -21,6 +21,8 @@ import readline from 'node:readline'
 import { after, afterEach, before, test } from 'node:test'
 
 import { loadConfig } from '../lib/config.mjs'
+import { resultNow } from '../lib/full.mjs'
+import { running } from '../lib/processes.mjs'
 import { listRuns } from '../lib/runs.mjs'
 import { alive, ask, endedOf, pickNext, runnerOf, ticketsOf, turnOf, turnsOf, turnsShown } from '../lib/turns.mjs'
 
@@ -60,7 +62,7 @@ const runnerGone = () => until(() => !runnerOf(env)?.alive, 'the runner to finis
  * A repository with lanes and gate turns as given (left out where undefined), whose one step writes when it starts and
  * ends, by the lane's folder, into `order` beside it, a second apart: two verifyings side by side would interleave.
  */
-const project = (slug, turns, steps = null) => {
+const project = (slug, turns, steps = null, full = null) => {
     const repo = path.join(scratch, 'work', slug)
     fs.mkdirSync(repo, { recursive: true })
     const order = path.join(scratch, `${slug}.order`)
@@ -71,7 +73,8 @@ const project = (slug, turns, steps = null) => {
             sides: {}, seam: [], generated: [],
             tiers: { 1: { label: 'the quick tests', steps: steps ?? [{ what: 'running the quick tests', command: 'sh', args: ['-c', step] }] } },
             greenOnNewest: true,
-            ...(turns === undefined ? {} : { turns })
+            ...(turns === undefined ? {} : { turns }),
+            ...(full ? { full } : {})
         },
         lane: { portBase: 19801, portCeiling: 19899, copyOnCreate: [], linkOnCreate: [], env: { file: '.env', portKey: 'PORT', perLane: {} }, makeDirs: [], seed: [], provision: [] }
     }
@@ -105,7 +108,8 @@ before(() => {
         LANEKIT_PORTS: '',
         LANEKIT_TURNS: turnsFolder,
         LANEKIT_TURNS_POLL_MS: '100',
-        XDG_STATE_HOME: path.join(scratch, 'state')
+        XDG_STATE_HOME: path.join(scratch, 'state'),
+        LANEKIT_CACHE: path.join(scratch, 'cache')
     }
     delete env.LAB_RESULTS
     delete env.LANEKIT_TURN
@@ -330,24 +334,56 @@ test('MCP\'s verify asks for a turn, follows it, and says how it ended as a pres
     await runnerGone()
 })
 
-test('a ticket waits while its project\'s full suite runs on main, and is verified once it has ended', async () => {
-    const { repo, said } = project('turns-full', { landWithin: 0 })
+test('a ticket waits while its project\'s full suite runs on main, and is verified once it has ended', async (t) => {
+    // A full run as `lane nightly` starts one, so what the runner looks for is a real one's command line. Its one step
+    // waits for `release`, a minute at the most.
+    const release = path.join(scratch, 'turns-full.release')
+    const full = { when: 'nightly', at: '03:00', steps: [{ what: 'running everything', command: 'sh', args: ['-c', `n=0; while [ ! -f '${release}' ] && [ $n -lt 600 ]; do sleep 0.1; n=$((n+1)); done`] }] }
+    const { repo, said } = project('turns-full', { landWithin: 0 }, null, full)
     const dir = laneWith(repo, 'after')
-    // A full run under way, as full.mjs writes one down: `running`, with a process that is there (this one).
-    const runs = path.join(repo, '.lanekit', 'runs')
-    fs.mkdirSync(runs, { recursive: true })
-    const record = path.join(runs, '2026-12-15T00-00-00Z-1-full.json')
-    const running = { id: '2026-12-15T00-00-00Z-1-full', kind: 'full', why: 'nightly', branch: 'main', sha: git(repo, 'rev-parse', 'main'), worktree: repo, result: 'running', pid: process.pid, host: os.hostname(), startedAt: new Date().toISOString() }
-    fs.writeFileSync(record, JSON.stringify(running))
+    const suite = spawn(process.execPath, [path.join(KIT, 'dev', 'full.mjs'), '--why', 'nightly'], { cwd: repo, env, stdio: 'ignore' })
+    t.after(() => { fs.writeFileSync(release, ''); suite.kill('SIGKILL') })
+    await until(() => listRuns(repo).some((run) => run.kind === 'full' && run.result === 'running'), 'the full suite to be under way')
     assert.equal((await verify(dir, '--queue')).code, 0)
     await until(() => turnOf(env)?.phase === 'full', 'the runner to wait for the full suite')
     assert.match(lane(repo, 'turns').out, /turns-full's full suite on main: under way since \d\d:\d\d, and its lanes wait for it/)
     await sleep(500)
     assert.deepEqual(said(), [], 'nothing verified while the full suite runs')
-    fs.writeFileSync(record, JSON.stringify({ ...running, result: 'passed' }))
+    fs.writeFileSync(release, '')
     const last = await until(() => ended(repo, 'turns-full', 'after'), 'its turn to end')
     assert.equal(last.code, 0)
     await runnerGone()
+})
+
+test('a full run left `running` whose number is now another program\'s holds nobody up, and is said to have stopped', async (t) => {
+    const { repo } = project('turns-reused', { landWithin: 0 })
+    const dir = laneWith(repo, 'after')
+    const stranger = spawn('sleep', ['60'], { stdio: 'ignore' })
+    t.after(() => stranger.kill('SIGKILL'))
+    const runs = path.join(repo, '.lanekit', 'runs')
+    fs.mkdirSync(runs, { recursive: true })
+    const left = { id: '2026-12-02T00-00-00Z-1-full', kind: 'full', why: 'nightly', branch: 'main', sha: git(repo, 'rev-parse', 'main'), worktree: repo, result: 'running', pid: stranger.pid, host: os.hostname(), startedAt: new Date().toISOString() }
+    fs.writeFileSync(path.join(runs, `${left.id}.json`), JSON.stringify(left))
+    assert.equal(alive(stranger.pid), true)
+    assert.equal(resultNow(left), 'stopped')
+    assert.equal(resultNow({ ...left, host: 'another-machine' }), 'running', 'a run of another host is believed')
+    assert.equal((await verify(dir, '--queue')).code, 0)
+    const last = await until(() => ended(repo, 'turns-reused', 'after'), 'its turn to be taken', 20000)
+    assert.equal(last.code, 0)
+    await runnerGone()
+})
+
+test('a process is told by its command, and believed where ps cannot say', () => {
+    const asked = []
+    const saying = (answer) => (command, args, options) => { asked.push({ command, args, options }); return answer }
+    const told = (answer) => running(process.pid, /dev\/full\.mjs/, saying(answer))
+    assert.equal(told({ status: 0, stdout: '/usr/bin/node /k/dev/full.mjs --why nightly\n' }), true)
+    assert.equal(told({ status: 0, stdout: 'sleep 60\n' }), false)
+    assert.equal(told({ error: new Error('ETIMEDOUT'), status: null, stdout: '' }), true, 'too slow')
+    assert.equal(told({ status: 1, stdout: '', stderr: 'ps: unrecognized option: p' }), true, 'a ps that takes no -p')
+    const { args, options } = asked[0]
+    assert.equal(args[0], '-ww', 'never a line cut short')
+    assert.ok(options.timeout > 0 && options.maxBuffer > 0)
 })
 
 test('a project without gate.turns verifies at once and leaves no turns folder', async () => {
